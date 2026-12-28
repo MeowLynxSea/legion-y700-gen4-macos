@@ -383,7 +383,17 @@ static void checkArrayRows() {
             surface.surface=true;
             surface.bytes+=64;
             assert(arrayProduct(d,{},x,y,20,gy,grid,product,{},surface) && !product.w);
-            assert(!arrayProduct(d,{},{},y,20,gy,grid,product,privateX,surface));
+            assert(arrayProduct(d,{},{},y,20,gy,grid,product,privateX,surface));
+            assert(!product.w && !product.x);
+            for (unsigned fault=0;fault<5;fault++) {
+                auto a=privateX,b=surface;
+                if (!fault) a.surface=true;
+                if (fault==1) b.output+=2;
+                if (fault==2) a.address=b.other=b.address+w.bytes; // overlaps allocator tail
+                if (fault==3) b.other+=2;
+                if (fault==4) a.address=0;
+                assert(!arrayProduct(d,{},{},y,20,gy,grid,product,a,b));
+            }
             for (int delta:{-2,1,130}) {
                 surface.bytes=privateW.bytes+delta;
                 assert(!arrayProduct(d,{},x,y,20,gy,grid,product,{},surface));
@@ -419,6 +429,19 @@ static void checkArrayRows() {
 
 static void checkGraph() {
     using namespace elden::compute;
+    PanelCommands<unsigned> batch;
+    for (unsigned slots=0;slots<=5;slots++) {
+        for (unsigned parts=0;parts<=5;parts++) {
+            bool ok=batch.collect(slots,parts,[](unsigned j){return j+1;});
+            assert(ok==(slots && slots<=4 && parts && slots%parts==0));
+            assert(batch.count==(ok ? slots/parts : 0));
+            for (unsigned j=0;j<batch.count;j++) assert(batch.items[j]==parts*(j+1));
+        }
+    }
+    for (unsigned missing=0;missing<4;missing++) {
+        assert(!batch.collect(4,1,[&](unsigned j){return j==missing ? 0 : j+1;}));
+        assert(batch.count==0);
+    }
     struct Node {
         bool commands=true,call=false,batchReady=false;
         unsigned packets=0;
@@ -459,6 +482,42 @@ static void checkGraph() {
     assert(!ComputeGraph(parts).hasWork(1));
     nodes[1].packets=nodes[9].packets=0;
     assert(ComputeGraph(parts).entries.empty());
+    // Price two independent accelerator candidates into one GPU
+    // prefix. No candidate may become both a companion and a root.
+    parts.resize(8);
+    for (unsigned j:{1u,3u,5u,7u}) {
+        nodes[j].packets=1;
+        auto &g=nodes[j].graph;
+        g.regions.resize(2);
+        g.linked=j!=1;
+        g.gpuUs=30;
+        g.slackUs=j==1 ? 70 : 110;
+    }
+    ComputeGraph priced(parts);
+    assert((priced.entries[1].gpu==std::vector<size_t>{3,5}));
+    assert(!priced.hasWork(3) && !priced.hasWork(5) && !priced.entries[7].assigned);
+    assert(!priced.sent(3)); // original nodes are kept until actual dispatch
+    nodes[3].graph.add({bytes+8,8},false);
+    assert(!ComputeGraph(parts).entries[3].assigned);
+    nodes[3].graph.regions.resize(2);
+    nodes[3].packets=0;
+    assert(ComputeGraph(parts).entries[1].gpu.size()==1);
+    std::atomic<int> qualified{0};
+    Product job{512,1024,1024,0,64,Format::Half,2,2048,nullptr,nullptr,nullptr,&qualified};
+    Balance cost;
+    cost.sample(job,1024,1600,1000);
+    GraphNode estimate;
+    estimate.measure(job,cost,1);
+    assert(!estimate.gpuUs && !estimate.slackUs);
+    qualified=1;
+    estimate.measure(job,cost,1);
+    assert(estimate.gpuUs==1600 && estimate.slackUs==700);
+    // A slow, narrow verification dispatch must not inflate the
+    // full GPU estimate or let an unprofitable split keep winning.
+    job.halfOutput=true;
+    cost.sample(job,group,2000,100);
+    assert(cost.readCosts().gpu==1600 && cost.witnessUs==2000);
+    assert(!cost.partition(job));
     GraphNode bad;
     assert(!bad.add({nullptr,20},true) && !bad.add({bytes,0},false));
     puts("PASS graph edges, nonadjacent moves, barriers and recordings");

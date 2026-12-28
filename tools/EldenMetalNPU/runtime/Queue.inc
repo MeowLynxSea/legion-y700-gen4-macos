@@ -88,7 +88,7 @@ void vectorTrial(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Submi
 }
 #endif
 template<class Submit>
-bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,ReuseScope &reuse,size_t pos,Submit submit,auto overlap) {
+bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,ReuseScope &reuse,size_t pos,Submit submit,const unsigned &companions) {
     if (busy.test_and_set(std::memory_order_acquire)) return false;
     Guard guard;
     const auto stamp=++generation;
@@ -134,7 +134,10 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
         start[j]=mach_absolute_time();
         return dma.post(j,s.geometry[j] | (j ? 0 : retained));
     };
-    uint64_t fences[4]={};
+    const unsigned parts=Balance::chunks(p);
+    if (!parts || n%parts) return abort();
+    PanelCommands<VkCommandBuffer> writes,prepares;
+    if (!audit && !writes.collect(n,parts,[&](unsigned j){return s.stores[j];})) return abort();
     bool packed=false;
 #ifdef ELDEN_NPU_RELEASE
     // Reuse the packed DMA panel, never the DSP's stale VTCM. An
@@ -155,7 +158,7 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
         if (local) layer=nullptr;
     }
     if (local || (layer && layer->data)) {
-        last=submit(s.reuseW);
+        last=submit(&s.reuseW,1,false);
         if (!join(last)) return abort();
         const auto checkStart=mach_absolute_time();
         checked=true;
@@ -165,34 +168,26 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
         if constexpr (traceQueue) fprintf(stderr,layer ? "LAYER hit=%d bytes=%zu check_us=%llu\n" : "CACHE matrix hit=%d bytes=%zu check_us=%llu\n",packed,view.size(),checkUs);
     }
 #endif
-    // Enqueue the next GPU conversion before waiting for the previous
-    // one. It has distinct storage, even during an earlier DSP read.
-    for (unsigned j=0;j<n;j++) {
-        if (!packed) {
-            auto commands=!j && retained ? (retained==ELDEN_QREUSE ? s.reuseX : s.reuseW) : s.prepares[j];
-            fences[j]=last=submit(commands);
-            if (!last) return abort();
-        }
-        if (j && !serial && ((!packed && !join(fences[j-1])) || !post(j-1))) return abort();
+    // One pack fence covers every independent DMA slot. Queue the
+    // prefix and verified graph siblings before the host waits, so
+    // GPU work can run while the DSP consumes the entire wave.
+    uint64_t packFence=0;
+    if (!packed) {
+        if (!prepares.collect(n,1,[&](unsigned j) {
+            return !j && retained ? (retained==ELDEN_QREUSE ? s.reuseX : s.reuseW) : s.prepares[j];
+        })) return abort();
+        packFence=last=submit(prepares.items,prepares.count,false);
+        if (!last) return abort();
     }
-    prefix=last=submit(audit?s.commands:s.prefix);
-    if (!prefix) return abort();
-    if (!serial && ((!packed && !join(fences[n-1])) || !post(n-1))) return abort();
-    if (serial) {
-        if (!join(prefix)) return abort();
-        for (unsigned j=0;j<n;j++) {
-            if (!post(j)) return abort();
-        }
-    }
-    // All DSP packets are now visible. Dispatch only a proven
-    // independent GPU companion before waiting for their outputs.
-    const int companions=serial || audit ? 0 : overlap();
-    if (companions<0) return abort();
+    prefix=submit(audit ? &s.commands : &s.prefix,1,!serial && !audit);
+    if (!prefix) return abort(); // keep the last successful DMA fence
+    last=prefix;
+    if (serial ? !join(prefix) : !packed && !join(packFence)) return abort();
+    for (unsigned j=0;j<n;j++) if (!post(j)) return abort();
     bool valid=true;
     double rms=0,peak=0;
     uint64_t service=0,queued=0,sync=0;
     unsigned stores=0;
-    const unsigned parts=Balance::chunks(p);
     Packet *buf[4]={};
     for (unsigned j=0;j<n;j++) {
         if (!dma.pop(v[j])) return abort();
@@ -230,10 +225,14 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
             valid=std::isfinite(rel) && norm>0 && rel<=0.001 && peak<=0.002*std::sqrt(norm)+0.0001;
             rms=std::max(rms,rel);
         }
-        if (!audit && !serial && valid) {if (!(last=submit(s.stores[j]))) return abort();stores|=1u<<j;}
     }
-    if (serial && !audit && valid) {
-        for (unsigned j=parts-1;j<n;j+=parts) {if (!(last=submit(s.stores[j]))) return abort();stores|=1u<<j;}
+    // No consumer can observe a partial result. Keep the GPU replay
+    // available until the witness from every column panel is checked.
+    if (!audit && valid) {
+        const auto stored=submit(writes.items,writes.count,false);
+        if (!stored) return abort();
+        last=stored;
+        for (unsigned j=parts-1;j<n;j+=parts) stores|=1u<<j;
     }
     if (!join(last)) return abort();
     if (!audit) {
@@ -266,7 +265,7 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
     memcpy(ticks,s.stamps.contents,sizeof ticks);
     uint64_t a=adreno::hostTime(gpu,ticks[0]),z=adreno::hostTime(gpu,ticks[1]);
     auto *raw=static_cast<const uint8_t *>(s.conversion.contents);
-    uint64_t convert=0;
+    uint64_t convert=0,begin=std::min(a,start[0]);
 #ifdef ELDEN_NPU_RELEASE
     uint64_t packUs=0;
     convert=checkUs;
@@ -281,6 +280,10 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
         if (packed && j) t[0]=t[1]=0; // no second activation or weight command
 #endif
         auto pack=dur(t[0],t[1]),store=dur(t[2],t[3]);
+        if (t[0] && t[0]<t[1]) {
+            const auto t0=adreno::hostTime(gpu,t[0]);
+            if (t0 && t0<begin) begin=t0;
+        }
         convert+=pack+store;
 #ifdef ELDEN_NPU_RELEASE
         packUs+=pack;
@@ -298,7 +301,7 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
     }
 #endif
     if (valid && z>a && z<=done && mode()==Mode::Parallel) {
-        const auto elapsed=micros(end-std::min(a,start[0]));
+        const auto elapsed=micros(end-begin);
         auto critical=std::max(micros(z-a),service)+convert;
         sync=elapsed>critical ? elapsed-critical : 0;
         Product measured=p;
@@ -313,9 +316,13 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
             auto active=service-(v[n-1][5]+v[n-1][6]+v[n-1][7]);
             if (active>feed) backlog=active-feed;
         }
-        // Companion runtime is useful work, not a fence sample.
-        s.balance->account(unsigned(convert/n),companions ? s.balance->fenceUs.load() : unsigned(sync),unsigned(1000*backlog/std::max(service,uint64_t(1))));
+        // Neither useful companion work nor a full CPU qualification
+        // should be charged as steady-state fence overhead.
+        s.balance->account(unsigned(convert/n),(companions || audit) ? s.balance->fenceUs.load() : unsigned(sync),unsigned(1000*backlog/std::max(service,uint64_t(1))));
     }
+    if constexpr (traceQueue) fprintf(stderr,"GROUP %llu packs=%u stores=%u gpu=%u prefix_us=%llu convert_us=%llu service_us=%llu total_us=%llu\n",
+        first,prepares.count,writes.count,companions,z>a ? micros(z-a) : 0ull,convert,service,
+        begin && end>begin ? micros(end-begin) : 0ull);
     if constexpr (traceQueue) fprintf(stderr,"RING %llu %u %u %u %u %u %u %u %llu %llu %llu %llu %llu %llu %llu %.8g %.8g\n",
         first,n,p.rows,p.columns,p.depth,p.gpuColumns,unsigned(audit),unsigned(valid),micros(a),micros(z),
         micros(ready),micros(done),micros(end),sync,queued,rms,peak);

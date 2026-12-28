@@ -211,6 +211,7 @@ inline bool plan(const Layout &l, Span w,Span x,Span y,unsigned gx,unsigned gy, 
 struct Balance {
     std::atomic<uint64_t> estimate{0};
     std::atomic<unsigned> skipped{0};
+    std::atomic<unsigned> witnessUs{0};
     struct Costs {
         double gpu,packet;
         static double volume(const Product &p,unsigned cols) {
@@ -240,7 +241,13 @@ struct Balance {
             double v=prior ? prior+rate*(value-prior) : value;
             return uint64_t(std::clamp(v+0.5,1.,1.e8));
         };
-        const auto g=smooth(c.gpu,gpuUs/Costs::volume(p,cols));
+        // A narrow NDArray witness is dominated by fixed dispatch
+        // latency. Extrapolating it to every column can make the full
+        // GPU several times slower on paper. Price the check separately
+        // and keep the calibrated full-grid rate for the comparison.
+        const bool witness=p.halfOutput && !p.rowBase && cols*4<p.columns;
+        if (witness) witnessUs=unsigned(smooth(witnessUs.load(),double(gpuUs)));
+        const auto g=witness && c.gpu ? uint64_t(c.gpu) : smooth(c.gpu,gpuUs/Costs::volume(p,cols));
         const auto h=smooth(c.packet,double(serviceUs)/((p.depth+tile-1)/tile));
         estimate.store((g<<32)|h,std::memory_order_relaxed);
         skipped.store(0,std::memory_order_relaxed);
@@ -266,6 +273,7 @@ struct Balance {
                 full.rows+=p.rowBase;
                 local.rows=p.gpuRows();
                 double prefix=costs.duration(local,p.rowBase ? p.columns : group);
+                if (!p.rowBase) prefix=std::max(prefix,double(witnessUs.load()));
                 double remote=(count+occupancy.load()/1000.)*costs.packet;
                 double total=std::max(prefix,remote)+count*double(conversionUs.load())+fenceUs.load();
                 if (total>=costs.duration(full,p.columns)*0.98 && skipped.fetch_add(1)%32!=31) return 0;

@@ -70,7 +70,7 @@ inline bool arrayProduct(const uint32_t (&d)[25],Span w,Span x,Span y,
         return s.bytes==size && s.covers(size) && !(uintptr_t(s.base)%2) &&
                apart(s.base,size,y.base,y.bytes);
     };
-    if (input.surface || (weight.surface && (w.base || !x.base))) return false;
+    if (input.surface || (weight.surface && w.base)) return false;
     if (!readable(w,nw,weight,nx) || !readable(x,nx,input,nw)) return false;
     if (w.base && x.base && !apart(w.base,nw,x.base,nx)) return false;
     if (!w.base && !x.base && (weight.address!=input.other || input.address!=weight.other ||
