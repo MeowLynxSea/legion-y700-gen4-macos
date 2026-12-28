@@ -124,7 +124,7 @@
  #include <initializer_list>
  #include <memory>
  #include <os/lock.h>
-@@ -22,12 +23,45 @@
+@@ -22,12 +23,48 @@
      QueueCall _Nullable call;                          // before all of it
      VkCommandBuffer _Nullable commands;
      std::vector<adreno::EventPoint> waits, signals;
@@ -133,6 +133,7 @@
 +    Slice stamps{};
 +    elden::compute::Balance *_Nullable balance = nullptr;
 +    bool adjacent = false;
++    __unsafe_unretained id _Nullable weightOwner=nil;
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +    elden::compute::Comparison comparison{};
 +#ifdef ELDEN_NPU_RELEASE
@@ -141,6 +142,8 @@
 +        const float *_Nullable output=nullptr;
 +        unsigned depth=0,rows=0,first=0,count=0,plan=0;
 +        Slice checked{};
++        const uint8_t *_Nullable weights=nullptr;
++        VkCommandBuffer _Nullable activation=nullptr;
 +        VkCommandBuffer _Nullable prepare[2]={},join[2]={},prefix=nullptr;
 +    } vector{};
 +#endif
@@ -238,7 +241,7 @@
      if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
      if (_arguments.changed()) _coded = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
      const uint32_t *size = asked.threadsPerThreadgroup;
-@@ -118,6 +140,103 @@
+@@ -118,6 +140,104 @@
          push(shader::recordAddressOffset(shader::Stage::Compute), written);
          _arguments.written();
      }
@@ -283,18 +286,19 @@
 +        nativeGrid(layout,dispatch.threadgroups[0],dispatch.threadgroups[1],grid) &&
 +        ((dispatch.threadgroups[2]==1 && _bound->_qualification.load()>=0 &&
 +        plan(layout,w,x,y,(unsigned(layout.rows)+31)/32,(unsigned(layout.columns)+group-1)/group,
-+             product,prior>=3 && !elden::ringRequested(),elden::ringRequested()))
++             product,prior>=3,elden::ringRequested()))
 +         || (!grid.compact && elden::ringRequested() && elden::batchAllowed() && _indirect.entries().empty() &&
 +             planeLayout(layout,w,x,y,dispatch.threadgroups[0],dispatch.threadgroups[1],
 +                         dispatch.threadgroups[2],planes) && _bound->_planeCosts[planes.kind()].assign(planes))
 +         )) {
 +        // Only pair consecutive dispatches on one encoder, with no
 +        // intervening commands, event, indirect resources or copy.
-+        const bool adjacent=!planes.batches && prior>=3 && prior==_recording.segments().size() &&
++        const bool adjacent=_serial && !planes.batches && prior>=3 && prior==_recording.segments().size() &&
 +            _indirect.entries().empty() &&
-+            independent(_recording.segments()[prior-2].product,product);
++            canOverlap(_recording.segments()[prior-2].product,product);
 +        auto &s=_recording.nextSegment();
 +        s.adjacent=adjacent;
++        s.weightOwner=_arguments->buffer(1).memory;
 +        s.balance=&_bound->_balance;
 +        s.product=product;
 +        s.product.qualification=&_bound->_qualification;
@@ -342,7 +346,7 @@
      adreno::dispatch(commands, dispatch);
  }
 
-@@ -153,6 +264,7 @@
+@@ -153,6 +273,7 @@
 
  // The command processor cannot divide a grid into threadgroups, so the GPU first writes a command from the arguments.
  void Dispatches::dispatchThreadsIndirect(uint64_t arguments) {
@@ -350,7 +354,7 @@
      if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
      AdrenoComputePipeline *fitting = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
      if (!(fitting = [fitting pipelineForCommandsIn:_recording])) return;
-@@ -209,6 +321,7 @@
+@@ -209,6 +330,7 @@
      return true;
  }
  bool Dispatches::execute(AdrenoIndirectCommands *commands, NSRange range) {
@@ -358,7 +362,7 @@
      if (![commands dispatches:range] || (commands->_inheritsPipeline && !_pipeline)) return false;
      const adreno::CommandRange some = {commands->_buffer->_address, commands->_layout.stride, uint32_t(range.location), uint32_t(range.length)};
      const shader::KernelPipeline *pipeline;
-@@ -216,6 +329,7 @@
+@@ -216,6 +338,7 @@
      return true;
  }
  bool Dispatches::execute(AdrenoIndirectCommands *commands, uint64_t range, AdrenoMemory *memory) {
@@ -366,7 +370,7 @@
      const NSRange all = NSMakeRange(0, commands.size);
      if (![commands dispatches:all] || (commands->_inheritsPipeline && !_pipeline)) return false;
      const shader::KernelPipeline *pipeline;
-@@ -227,11 +341,13 @@
+@@ -227,11 +350,13 @@
  // ---- order
 
  void Dispatches::use(AdrenoMemory *memory, bool written) {
@@ -402,7 +406,7 @@
          for (size_t p = 0; p < parts.size(); p++) {
              const auto &[recording, segment] = parts[p];
              // What came before a wait does not wait, not even to be called done.
-@@ -192,6 +198,108 @@
+@@ -192,6 +198,135 @@
              if (segment->call && !failure) batch.waits.push_back(makeCall(segment->call, work));
              if (named != recording) nameSurfaces(*recording, batch.surfaces);
              named = recording;
@@ -437,13 +441,40 @@
 +                            submitPart();
 +                            return failure ? 0 : _state->submitted;
 +                        })) continue;
-+                    if (segment->packets && !failure && executeRing(*segment,_state->device->_gpu,_state->queue,
-+                        reuse,p,
++                    unsigned dispatched=0;
++                    const bool accepted=segment->packets && !failure &&
++                        executeRing(*segment,_state->device->_gpu,_state->queue,reuse,p,
 +                        [&](VkCommandBuffer commands) -> uint64_t {
 +                            batch.commands.push_back(commands);
 +                            submitPart();
 +                            return failure ? 0 : _state->submitted;
-+                        })) continue;
++                        },[&]() -> int {
++                            // Bound lookahead to two consecutive projections
++                            // left on the GPU by the cost model. Check every
++                            // earlier node and never cross a wait or signal.
++                            for (;dispatched<2;dispatched++) {
++                                size_t j=p+2*(dispatched+1);
++                                if (j+1>=parts.size() || !clean(j-1) || !clean(j)) break;
++                                const auto *other=parts[j].segment;
++                                if (!other->adjacent || other->packets || other->batchReady ||
++                                    !canOverlap(segment->product,other->product)) break;
++                                batch.commands.push_back(parts[j-1].segment->commands);
++                                batch.commands.push_back(other->commands);
++                            }
++                            if (!dispatched) return 0;
++                            submitPart();
++                            if constexpr (traceQueue) fprintf(stderr,"GRAPH independent gpu=%u\n",dispatched);
++                            return failure ? -1 : int(dispatched);
++                        });
++                    if (dispatched) {
++                        // Never replay the already submitted companion when
++                        // the first node needs a full GPU retry.
++                        if (!accepted && !failure) batch.commands.push_back(segment->commands);
++                        p+=2*dispatched;
++                        reuse={};
++                        continue;
++                    }
++                    if (accepted) continue;
 +                } else
 +#endif
 +                if (worthTrying(*segment,following)) {

@@ -95,6 +95,7 @@ struct Relay {
     Client channel;
     Arena arena;
     bool shared=false,registered=false;
+    uint64_t session=0;
     uint8_t *base=nullptr;
     uint64_t serial=0;
     unsigned count=0,sent=0,received=0;
@@ -120,6 +121,7 @@ struct Relay {
                 drain();
                 return false;
             }
+            ++session;
             registered=true;
         }
         count=n;

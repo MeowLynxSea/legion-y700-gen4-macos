@@ -151,7 +151,15 @@ static void verify(bool quant,unsigned n,unsigned m,unsigned k,unsigned scalar) 
     q.y=p.y+4;
     assert(!independent(p,q));
     q.y=reinterpret_cast<uint8_t *>(second.data());
-    q.x+=p.scalar;
+    q.x=p.y+4;
+    assert(!canOverlap(p,q));
+    q.x=p.x;
+    q.y=const_cast<uint8_t *>(p.x)+p.scalar;
+    assert(!canOverlap(p,q));
+    q.y=reinterpret_cast<uint8_t *>(second.data());
+    std::vector<uint8_t> different(size_t(p.rows)*p.depth*p.scalar);
+    q.x=different.data();
+    assert(canOverlap(p,q));
     assert(!independent(p,q));
     b->output[0]=Half(INFINITY);
     assert(!b->collect(p,false));
@@ -265,7 +273,45 @@ static void checkPlanes() {
     puts("PASS plane layout, eligibility, short waves, prefix trimming");
 }
 
+static void checkWeightMemo() {
+    using namespace elden::compute;
+    uint8_t data[68]{},shadow[68]{};
+    WeightMemo memo;
+    WeightView key{data,34,2,32,2};
+    assert(!memo.matches(key,1,shadow));
+    memo.observe(key,1,shadow,false);
+    assert(!memo.matches(key,2,shadow));
+    memo.observe(key,2,shadow,false);
+    assert(memo.matches(key,3,shadow));
+    auto wrong=key;
+    wrong.layout=0;
+    assert(!memo.matches(wrong,3,shadow));
+    assert(!memo.matches(key,4,shadow)); // queue ownership changed
+    for (auto &byte:data) {
+        byte^=1;
+        assert(!memo.matches(key,3,shadow));
+        byte^=1;
+    }
+    uint8_t *alias=data+34;
+    alias[33]=255;
+    memo.observe(key,3,shadow,false);
+    assert(memo.matches(key,4,shadow));
+    memo.observe(key,4,shadow,true);
+    assert(memo.matches(key,5,shadow));
+    assert(!memo.account(false,false,150,20));
+    for (unsigned i=0;i<8;i++) assert(!memo.account(true,true,40,10));
+    for (unsigned i=0;i<8;i++) assert(memo.account(true,true,40,200)==(i==7));
+    for (unsigned epoch=5;epoch<37;epoch++) {
+        assert(!memo.matches(key,epoch,shadow));
+        memo.observe(key,epoch,shadow,false);
+    }
+    memo.observe(key,37,shadow,false);
+    assert(memo.matches(key,38,shadow));
+    memo={};
+    assert(!memo.matches(key,38,shadow));
+}
 int main() {
+    checkWeightMemo();
     checkQueuePolicy();
     checkPlanes();
     checkVector();

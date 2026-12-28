@@ -265,9 +265,9 @@ static void prepareConversion(Recording &rec,Segment &s,const StageArguments &or
         };
         if (queue) {
             s.prepares[slot]=encode(false,repeat);
-            if (!slot && parts==1 && s.adjacent && !elden::repack()) {
-                s.reuseX=encode(false,true);
-                if (count==1) s.reuseW=encode(false,false,true);
+            if (!slot && parts==1 && !vectorTest && !elden::repack()) {
+                if (s.adjacent) s.reuseX=encode(false,true);
+                if (count<=2) s.reuseW=encode(false,false,true);
             }
             if (!vectorTest && (slot+1)%parts==0) s.stores[slot]=encode(true);
         } else {

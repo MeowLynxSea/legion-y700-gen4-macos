@@ -7,6 +7,19 @@ static bool disabled=false;
 static uint64_t generation=0;
 struct Guard { ~Guard(){busy.clear(std::memory_order_release);} };
 #ifdef ELDEN_NPU_RELEASE
+// Protected by busy. Never hold a resource or a second arena alive.
+static WeightMemo weights;
+static __weak id owner;
+static uint64_t session=0;
+static bool sameOwner(id resource,uint64_t connection) {
+    if (!resource || owner!=resource || session!=connection) {
+        weights={};
+        owner=resource;
+        session=connection;
+        return false;
+    }
+    return true;
+}
 #include "VectorQueue.inc"
 #endif
 struct ReuseScope {
@@ -67,7 +80,7 @@ void vectorTrial(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Submi
 }
 #endif
 template<class Submit>
-bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,ReuseScope &reuse,size_t pos,Submit submit) {
+bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,ReuseScope &reuse,size_t pos,Submit submit,auto overlap) {
     if (busy.test_and_set(std::memory_order_acquire)) return false;
     Guard guard;
     const auto stamp=++generation;
@@ -106,7 +119,7 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
     if (s.reuseX && reuse.stamp+1==stamp && reuse.next==pos && reuse.previous &&
         independent(reuse.previous->product,p)) {
         const auto &prev=reuse.previous->product;
-        retained=s.reuseW && reuse.previous->packets==1 && prev.w==p.w &&
+        retained=n==1 && s.reuseW && reuse.previous->packets==1 && prev.w==p.w &&
                  prev.columns==p.columns && prev.first==p.first ? ELDEN_QSAME_W : ELDEN_QREUSE;
     }
     auto post=[&](unsigned j) {
@@ -114,23 +127,51 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
         return dma.post(j,s.geometry[j] | (j ? 0 : retained));
     };
     uint64_t fences[4]={};
+    bool packed=false;
+#ifdef ELDEN_NPU_RELEASE
+    // Reuse the packed DMA panel, never the DSP's stale VTCM. An
+    // activation-only fence also retires all preceding GPU writes before
+    // comparing the current bytes (including writes via an alias).
+    static_assert(ELDEN_QSLOTS>=4 && ELDEN_DMA_BYTES>=(4u<<20));
+    const bool cacheable=n<=2 && dma.shared && s.reuseW && s.weightOwner;
+    WeightView view{p.w+size_t(p.first)*p.weightStride,p.weightStride,
+                    p.columns-p.first,p.depth,unsigned(p.format)};
+    bool checked=false;
+    uint64_t checkUs=0;
+    if (cacheable && sameOwner(s.weightOwner,dma.session) && !retained &&
+        weights.ready && weights.candidate(view,stamp)) {
+        last=submit(s.reuseW);
+        if (!join(last)) return abort();
+        const auto checkStart=mach_absolute_time();
+        checked=true;
+        packed=weights.matches(view,stamp,dma.payload(3));
+        checkUs=micros(mach_absolute_time()-checkStart);
+        if constexpr (traceQueue) fprintf(stderr,"CACHE matrix hit=%d bytes=%zu check_us=%llu\n",packed,view.size(),checkUs);
+    }
+#endif
     // Enqueue the next GPU conversion before waiting for the previous
     // one. It has distinct storage, even during an earlier DSP read.
     for (unsigned j=0;j<n;j++) {
-        auto commands=!j && retained ? (retained==ELDEN_QREUSE ? s.reuseX : s.reuseW) : s.prepares[j];
-        fences[j]=last=submit(commands);
-        if (!last) return abort();
-        if (j && !serial && (!join(fences[j-1]) || !post(j-1))) return abort();
+        if (!packed) {
+            auto commands=!j && retained ? (retained==ELDEN_QREUSE ? s.reuseX : s.reuseW) : s.prepares[j];
+            fences[j]=last=submit(commands);
+            if (!last) return abort();
+        }
+        if (j && !serial && ((!packed && !join(fences[j-1])) || !post(j-1))) return abort();
     }
     prefix=last=submit(audit?s.commands:s.prefix);
     if (!prefix) return abort();
-    if (!serial && (!join(fences[n-1]) || !post(n-1))) return abort();
+    if (!serial && ((!packed && !join(fences[n-1])) || !post(n-1))) return abort();
     if (serial) {
         if (!join(prefix)) return abort();
         for (unsigned j=0;j<n;j++) {
             if (!post(j)) return abort();
         }
     }
+    // All DSP packets are now visible. Dispatch only a proven
+    // independent GPU companion before waiting for their outputs.
+    const int companions=serial || audit ? 0 : overlap();
+    if (companions<0) return abort();
     bool valid=true;
     double rms=0,peak=0;
     uint64_t service=0,queued=0,sync=0;
@@ -195,26 +236,49 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
     }
     if (!valid) *p.qualification=-1;
     else if (audit) *p.qualification=1;
+#ifdef ELDEN_NPU_RELEASE
+    if (valid && cacheable) {
+        const auto begin=mach_absolute_time();
+        bool unchanged=retained==ELDEN_QSAME_W && weights.ready && weights.candidate(view,stamp);
+        weights.observe(view,stamp,dma.payload(3),packed || unchanged);
+        checkUs+=micros(mach_absolute_time()-begin);
+    }
+#endif
     uint64_t end=mach_absolute_time();
     uint64_t ticks[2];
     memcpy(ticks,s.stamps.contents,sizeof ticks);
     uint64_t a=adreno::hostTime(gpu,ticks[0]),z=adreno::hostTime(gpu,ticks[1]);
     auto *raw=static_cast<const uint8_t *>(s.conversion.contents);
     uint64_t convert=0;
+#ifdef ELDEN_NPU_RELEASE
+    uint64_t packUs=0;
+    convert=checkUs;
+#endif
     const auto dur=[&](uint64_t l,uint64_t h) {
         return l<h ? micros(adreno::hostTime(gpu,h)-adreno::hostTime(gpu,l)) : uint64_t(0);
     };
     for (unsigned j=0;j<n;j++) {
         uint64_t t[4]={};
         memcpy(t,raw+32*j,(stores&(1u<<j)) ? 32 : 16);
+#ifdef ELDEN_NPU_RELEASE
+        if (packed && j) t[0]=t[1]=0; // no second activation or weight command
+#endif
         auto pack=dur(t[0],t[1]),store=dur(t[2],t[3]);
         convert+=pack+store;
+#ifdef ELDEN_NPU_RELEASE
+        packUs+=pack;
+#endif
         auto ts=[&](uint64_t tick){return tick ? micros(adreno::hostTime(gpu,tick)) : 0ull;};
         if constexpr (traceQueue) fprintf(stderr,"PHASE %llu %llu %llu %llu %llu\n",v[j][0],ts(t[0]),ts(t[1]),ts(t[2]),ts(t[3]));
         if constexpr (traceQueue) fprintf(stderr,"SLOT %llu %u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
             v[j][0],j,pack,store,micros(start[j]),micros(stop[j]),v[j][1],v[j][2],v[j][3],
             v[j][4],v[j][5],v[j][6],v[j][7],v[j][8],v[j][9],micros(adreno::hostTime(gpu,t[0])));
     }
+#ifdef ELDEN_NPU_RELEASE
+    if (valid && cacheable && !retained && weights.account(checked,packed,packUs,checkUs)) {
+        if constexpr (traceQueue) fprintf(stderr,"CACHE backoff bytes=%zu\n",view.size());
+    }
+#endif
     if (valid && z>a && z<=done && mode()==Mode::Parallel) {
         const auto elapsed=micros(end-std::min(a,start[0]));
         auto critical=std::max(micros(z-a),service)+convert;
@@ -229,7 +293,8 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
             auto active=service-(v[n-1][5]+v[n-1][6]+v[n-1][7]);
             if (active>feed) backlog=active-feed;
         }
-        s.balance->account(unsigned(convert/n),unsigned(sync),unsigned(1000*backlog/std::max(service,uint64_t(1))));
+        // Companion runtime is useful work, not a fence sample.
+        s.balance->account(unsigned(convert/n),companions ? s.balance->fenceUs.load() : unsigned(sync),unsigned(1000*backlog/std::max(service,uint64_t(1))));
     }
     if constexpr (traceQueue) fprintf(stderr,"RING %llu %u %u %u %u %u %u %u %llu %llu %llu %llu %llu %llu %llu %.8g %.8g\n",
         first,n,p.rows,p.columns,p.depth,p.gpuColumns,unsigned(audit),unsigned(valid),micros(a),micros(z),

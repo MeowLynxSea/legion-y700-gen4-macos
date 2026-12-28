@@ -92,13 +92,78 @@ struct Product {
     std::atomic<int> *qualification;
     uint64_t elements() const { return uint64_t(rows)*(columns-gpuColumns); }
 };
-// Adjacent dispatches may share read-only inputs. No output may alias
-// any other operand, even across two different suballocations of a heap.
-inline bool independent(const Product &a,const Product &b) {
+// A single bounded, process-local panel. Only the current retained
+// resource may be read. Old addresses are keys, never dereferenced.
+// The packed bytes live in slots zero and one, the exact comparison image in
+// unused slot three. Any other queue use consumes a generation.
+struct WeightView {
+    const uint8_t *source;
+    unsigned stride,rows,depth,layout;
+    size_t size() const {return size_t(stride)*rows;}
+    bool operator==(const WeightView &v) const {
+        return source==v.source && stride==v.stride && rows==v.rows &&
+               depth==v.depth && layout==v.layout;
+    }
+};
+struct WeightMemo {
+    WeightView last{};
+    uint64_t generation=0;
+    bool ready=false;
+    unsigned samples=0,skip=0;
+    uint64_t packUs=0,spentUs=0,savedUs=0;
+    bool candidate(WeightView v,uint64_t epoch) const {
+        return v.source && v.size() && v.size()<=(4u<<20) && generation &&
+               generation+1==epoch && last==v;
+    }
+    bool matches(WeightView v,uint64_t epoch,const void *shadow) const {
+        return ready && candidate(v,epoch) && !memcmp(shadow,v.source,v.size());
+    }
+    void observe(WeightView v,uint64_t epoch,void *shadow,bool hit) {
+        // Admit on the second use only. Streaming weights never copy.
+        bool same=candidate(v,epoch);
+        if (!same) *this={};
+        ready=same && !skip;
+        if (skip) --skip;
+        if (ready && !hit) memcpy(shadow,v.source,v.size());
+        last=v;
+        generation=epoch;
+    }
+    // Exact validation can cost more than a new GPU pack. Compare
+    // measured activation, validation and snapshot costs to an actual
+    // full conversion. Back off for this key, then sample again.
+    bool account(bool checked,bool hit,uint64_t gpuUs,uint64_t cpuUs) {
+        if (!hit && gpuUs) packUs=gpuUs;
+        if (!ready || !packUs) return false;
+        spentUs+=cpuUs;
+        if (!checked) return false;
+        if (hit) {
+            savedUs+=packUs;
+            spentUs+=gpuUs;
+        }
+        if (++samples<8) return false;
+        if (spentUs>=savedUs) {
+            ready=false;
+            skip=32;
+        }
+        samples=0;
+        savedUs=spentUs=0;
+        return !ready;
+    }
+};
+// Serial encoders only. Check all cross-node read/write hazards even
+// for suballocations. Inputs need not be the same to run independently.
+inline bool canOverlap(const Product &a,const Product &b) {
     uint64_t ay=4ull*a.rows*a.columns,by=4ull*b.rows*b.columns;
-    return a.x==b.x && a.format==b.format && a.rows==b.rows && a.scalar==b.scalar && a.depth==b.depth &&
-        apart(a.y,ay,b.y,by) && apart(a.y,ay,b.w,uint64_t(b.columns)*b.weightStride) &&
-        apart(b.y,by,a.w,uint64_t(a.columns)*a.weightStride);
+    return apart(a.y,ay,b.y,by) &&
+        apart(a.y,ay,b.w,uint64_t(b.columns)*b.weightStride) &&
+        apart(a.y,ay,b.x,uint64_t(b.rows)*b.depth*b.scalar) &&
+        apart(b.y,by,a.w,uint64_t(a.columns)*a.weightStride) &&
+        apart(b.y,by,a.x,uint64_t(a.rows)*a.depth*a.scalar);
+}
+// Skipping an input conversion additionally requires identical inputs.
+inline bool independent(const Product &a,const Product &b) {
+    return a.x==b.x && a.format==b.format && a.rows==b.rows &&
+        a.scalar==b.scalar && a.depth==b.depth && canOverlap(a,b);
 }
 
 inline bool plan(const Layout &l, Span w,Span x,Span y,unsigned gx,unsigned gy, Product &p,bool companion=false,bool ring=false) {
