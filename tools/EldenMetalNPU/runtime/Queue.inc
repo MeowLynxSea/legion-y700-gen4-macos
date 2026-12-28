@@ -141,8 +141,8 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
     // activation-only fence also retires all preceding GPU writes before
     // comparing the current bytes (including writes via an alias).
     static_assert(ELDEN_QSLOTS>=4 && ELDEN_DMA_BYTES>=(4u<<20));
-    const bool cacheable=n<=2 && dma.shared && s.reuseW && s.weightOwner;
-    WeightView view{p.w+size_t(p.first)*p.weightStride,p.weightStride,
+    const bool cacheable=p.w && n<=2 && dma.shared && s.reuseW && s.weightOwner;
+    WeightView view{p.w ? p.w+size_t(p.first)*p.weightStride : nullptr,p.weightStride,
                     p.columns-p.first,p.depth,unsigned(p.format)};
     bool checked=false;
     uint64_t checkUs=0;

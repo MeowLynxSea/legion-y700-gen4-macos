@@ -371,10 +371,32 @@ static void checkArrayRows() {
             assert(grid.prefix(product.prefixGroupsInput())<gy);
             PrivateInput privateX{0x10000000,x.bytes,0x20000000,0x30000000};
             assert(arrayProduct(d,w,{},y,20,gy,grid,product,privateX) && !product.x);
-            for (auto address:{privateX.weight,privateX.output-2,privateX.address+1,UINT64_MAX-1}) {
+            for (auto address:{privateX.other,privateX.output-2,privateX.address+1,UINT64_MAX-1}) {
                 auto wrong=privateX; wrong.address=address;
                 assert(!arrayProduct(d,w,{},y,20,gy,grid,product,wrong));
             }
+            PrivateInput privateW{privateX.other,w.bytes,privateX.address,privateX.output};
+            assert(arrayProduct(d,{},x,y,20,gy,grid,product,{},privateW) && !product.w);
+            assert(arrayProduct(d,{},{},y,20,gy,grid,product,privateX,privateW));
+            assert(!product.w && !product.x);
+            auto surface=privateW;
+            surface.surface=true;
+            surface.bytes+=64;
+            assert(arrayProduct(d,{},x,y,20,gy,grid,product,{},surface) && !product.w);
+            assert(!arrayProduct(d,{},{},y,20,gy,grid,product,privateX,surface));
+            for (int delta:{-2,1,130}) {
+                surface.bytes=privateW.bytes+delta;
+                assert(!arrayProduct(d,{},x,y,20,gy,grid,product,{},surface));
+            }
+            auto wrongW=privateW;
+            --wrongW.bytes;
+            assert(!arrayProduct(d,{},x,y,20,gy,grid,product,{},wrongW));
+            for (auto address:{privateX.address,privateX.output-2,privateW.address+1,UINT64_MAX-1}) {
+                wrongW=privateW; wrongW.address=address;
+                assert(!arrayProduct(d,{},x,y,20,gy,grid,product,{},wrongW));
+            }
+            wrongW=privateW; wrongW.other+=2;
+            assert(!arrayProduct(d,{},{},y,20,gy,grid,product,privateX,wrongW));
             --privateX.bytes;
             assert(!arrayProduct(d,w,{},y,20,gy,grid,product,privateX));
             assert(!arrayProduct(d,w,{},y,20,gy,grid,product));
