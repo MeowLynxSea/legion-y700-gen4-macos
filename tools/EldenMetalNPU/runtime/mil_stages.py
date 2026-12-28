@@ -125,7 +125,7 @@ def size(ty):
     return math.prod(ty[1]) * ({"fp16": 2, "fp32": 4}.get(ty[0], 4))
 
 
-def plan(lines, limit, *, pointwise=False):
+def plan(lines, limit, *, pointwise=False, live_workspace=False, spatial_norm=False):
 
     if (
         len(lines) < 7
@@ -170,11 +170,36 @@ def plan(lines, limit, *, pointwise=False):
         if name not in types or name in constants or name in initial:
             raise ValueError("Expected a computed tensor output")
         last[name] = len(ops)
+    if spatial_norm:
+        if __package__:
+            from .spatial_norm import fuse
+        else:
+            from spatial_norm import fuse
+        before = len(ops)
+        ops = list(fuse(ops, constants, types, final, attr))
+        if before == len(ops):
+            raise ValueError("No eligible spatial normalization chain")
+        print("fused spatial norms", (before - len(ops)) // 4)
+        last = {
+            name: i
+            for i, op in enumerate(ops)
+            for values in op[2].values()
+            for name in values
+        }
+        last.update(dict.fromkeys(final, len(ops)))
     # The live set determines the size of the hand-off between stages.
     # Prefer cuts late in a budget window when the live set is small.
     cuts = boundaries(ops, constants, types, last, limit)
     return encode(
-        initial, final, ops, constants, types, last, cuts, pointwise=pointwise
+        initial,
+        final,
+        ops,
+        constants,
+        types,
+        last,
+        cuts,
+        pointwise=pointwise,
+        live_workspace=live_workspace,
     )
 
 
@@ -215,7 +240,18 @@ def boundaries(ops, constants, types, last, limit):
     return cuts
 
 
-def encode(initial, final, ops, constants, types, last, cuts, *, pointwise=False):
+def encode(
+    initial,
+    final,
+    ops,
+    constants,
+    types,
+    last,
+    cuts,
+    *,
+    pointwise=False,
+    live_workspace=False,
+):
     from coremltools.proto import Model_pb2 as model
 
     result = model.Model(specificationVersion=8)
@@ -249,6 +285,11 @@ def encode(initial, final, ops, constants, types, last, cuts, *, pointwise=False
                 if last.get(name, -1) >= hi:
                     outs[name] = types[name]
             graph.append(op)
+        # One-stage graphs can be compiled directly. Keep the public
+        # interface order, including unused function arguments.
+        if len(cuts) == 2:
+            external = initial
+            outs = {name: types[name] for name in final}
         for name in external:
             feature(stage.description.input, name, types[name])
             varout(f.inputs.add(), name, types[name])
@@ -264,7 +305,7 @@ def encode(initial, final, ops, constants, types, last, cuts, *, pointwise=False
             else:
                 from pointwise import lower
             before = sum(item[0] == "conv" for item in graph)
-            graph = lower(graph, types, attr)
+            graph = lower(graph, types, attr, exports=outs if live_workspace else None)
             print(
                 "pointwise projections",
                 before - sum(item[0] == "conv" for item in graph),
@@ -466,19 +507,59 @@ def prepare_dense(graph, outer, weights, stages, mapped_weights):
 
 
 def prepare(
-    source, dest, limit, *, pointwise=False, dense_weights=False, mapped_weights=None
+    source,
+    dest,
+    limit,
+    *,
+    pointwise=False,
+    dense_weights=False,
+    mapped_weights=None,
+    live_workspace=False,
+    spatial_norm=False,
 ):
     from coremltools.proto import Model_pb2 as model
 
+    if live_workspace and not pointwise:
+        raise ValueError("Live workspace requires pointwise lowering")
     if mapped_weights not in (None, "filters", "shared", "all"):
         raise ValueError("Unsupported mapping mode")
     if source.suffix != ".mlmodelc" or not source.is_dir():
         raise ValueError("Expected .mlmodelc")
     data = (source / "model.mil").read_text().splitlines()
-    graph = plan(data, limit, pointwise=pointwise)
-    if len(graph.pipeline.models) < 2:
-        raise ValueError("Graph fits a single stage. Use the original model")
+    graph = plan(
+        data,
+        limit,
+        pointwise=pointwise,
+        live_workspace=live_workspace,
+        spatial_norm=spatial_norm,
+    )
     weights = source / "weights" / "weight.bin"
+    if len(graph.pipeline.models) < 2:
+        if not spatial_norm:
+            raise ValueError("Graph fits a single stage. Use the original model")
+        if dense_weights or mapped_weights:
+            raise ValueError(
+                "Single-stage conversion requires --spatial-norm and original weights"
+            )
+        # No extra pipeline, custom model or mapping for a single native graph.
+        with tempfile.TemporaryDirectory(dir=dest) as folder:
+            work = Path(folder)
+            needs_weights = any("BLOBFILE(" in line for line in data)
+            if needs_weights:
+                if not weights.is_file():
+                    raise ValueError("Missing weight file")
+                (work / "weights").mkdir()
+                shutil.copyfile(weights, work / "weights" / "weight.bin")
+            built = compile_model(graph.pipeline.models[0], work, source.stem)
+            emitted = built / "weights" / "weight.bin"
+            if needs_weights and (
+                emitted.is_symlink()
+                or not emitted.is_file()
+                or file_digest(emitted) != file_digest(weights)
+            ):
+                raise ValueError("Compiler changed the weight file")
+            built.rename(dest / built.name)
+        return
     if not weights.is_file():
         raise ValueError("Missing weight file")
     stages = dest / "stages"
@@ -532,6 +613,16 @@ def main():
         help="lower compatible FP16 1x1 convolutions",
     )
     parser.add_argument(
+        "--live-workspace",
+        action="store_true",
+        help="reuse pointwise workspace estimates after the last consumer in a stage",
+    )
+    parser.add_argument(
+        "--spatial-norm",
+        action="store_true",
+        help="fuse closed FP32 spatial reduction chains into instance_norm",
+    )
+    parser.add_argument(
         "--dense-weights",
         action="store_true",
         help="materialize FP16 lookup tables once and store per-stage weights",
@@ -543,6 +634,8 @@ def main():
         "matrix operands (implies --dense-weights)",
     )
     args = parser.parse_args()
+    if args.live_workspace and not args.pointwise:
+        parser.error("--live-workspace requires --pointwise")
     dest = args.output.resolve()
     if dest.exists() or len({p.name for p in args.programs}) != len(args.programs):
         parser.error("Supply a new output and distinct model basenames")
@@ -557,6 +650,8 @@ def main():
                 work,
                 args.budget_mib << 20,
                 pointwise=args.pointwise,
+                live_workspace=args.live_workspace,
+                spatial_norm=args.spatial_norm,
                 dense_weights=args.dense_weights,
                 mapped_weights=args.mapped_weights,
             )

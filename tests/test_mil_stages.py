@@ -203,6 +203,56 @@ class PointwiseLowering(unittest.TestCase):
         self.types.update(x=("fp16", (1, 320, 10, 30)), y=("fp16", (1, 384, 10, 30)))
         self.assertEqual(self.lower(self.node()), [self.node()])
 
+    def test_workspace_reuse_waits_for_every_alias_and_export(self):
+        from tools.EldenMetalNPU.runtime.mil_stages import attr
+        from tools.EldenMetalNPU.runtime.pointwise import lower
+
+        self.types.update(y2=self.types["y"], alias=self.types["y"], z=self.types["y"])
+        a, b = self.node(), self.node("y2")
+        view = ("reshape", {"alias": self.types["alias"]}, {"x": ["y"]}, "")
+        use = (
+            "add",
+            {"z": self.types["z"]},
+            {"x": ["alias"], "y": ["alias"]},
+            "",
+        )
+        budget = 2 * 640 * (320 + 384)
+
+        def count(graph, exports):
+            ops = lower(graph, self.types, attr, workspace=budget, exports=exports)
+            return sum(item[0] == "matmul" for item in ops)
+
+        self.assertEqual(count([a, view, use, b], {"z", "y2"}), 2)
+        self.assertEqual(count([a, view, b, use], {"z", "y2"}), 1)
+        self.assertEqual(count([a, view, use, b], {"alias", "z", "y2"}), 1)
+        self.assertEqual(count([a, view, use, b], {"y", "z", "y2"}), 1)
+        self.assertEqual(count([a, view, use, b], None), 1)
+
+    def test_workspace_keeps_shared_input_until_its_last_reader(self):
+        from tools.EldenMetalNPU.runtime.mil_stages import attr
+        from tools.EldenMetalNPU.runtime.pointwise import lower
+
+        self.types.update(x2=self.types["x"], y2=self.types["y"], y3=self.types["y"])
+        a, b, c = self.node(), self.node("y2"), self.node("y3")
+        b = (b[0], b[1], {**b[2], "x": ["x2"]}, b[3])
+        use = ("add", {"z": self.types["y"]}, {"x": ["y"], "y": ["y"]}, "")
+        budget = 2 * 640 * (320 + 384)
+        ops = lower(
+            [a, use, b, c],
+            self.types,
+            attr,
+            workspace=budget,
+            exports={"y2", "y3", "z"},
+        )
+        self.assertIn(b, ops)
+        matrices = [op[2]["x"] for op in ops if op[0] == "matmul"]
+        self.assertEqual(len(matrices), 2)
+        self.assertEqual(matrices[0], matrices[1])
+        ops = lower(
+            [a, use, b], self.types, attr, workspace=budget, exports={"y2", "z"}
+        )
+        self.assertEqual(sum(op[0] == "matmul" for op in ops), 2)
+
 
 class PaletteMaterialization(unittest.TestCase):
     def setUp(self):
@@ -330,3 +380,87 @@ class WeightViews(unittest.TestCase):
             op.inputs["x"].arguments.add().name = x
             op.inputs["y"].arguments.add().name = y
         self.assertEqual(externalize(stage, "shared"), {"a": 64, "b": 128})
+
+
+class SpatialNormalization(unittest.TestCase):
+    def setUp(self):
+        self.shape = (3, 7, 5, 9, 13)
+        dtype = ("fp32", self.shape)
+        self.types = dict.fromkeys(
+            ["input", "delta", "squared", "out", "spatial_norm_0"], dtype
+        )
+        self.types.update(
+            dict.fromkeys(
+                ["avg", "variance", "regularized", "std"], ("fp32", (3, 7, 1, 1, 1))
+            )
+        )
+        self.constants = {}
+        self.literal("axes", "int32, [3]", "[2, 3, 4]")
+        self.literal("keep", "bool, []", "true")
+        self.literal("epsilon", "fp32, []", "0x1.0c6f7ap-20")
+
+        def op(tag, out, **inputs):
+            return tag, {out: self.types[out]}, {k: [v] for k, v in inputs.items()}, out
+
+        self.ops = [
+            op("reduce_mean", "avg", x="input", axes="axes", keep_dims="keep"),
+            op("sub", "delta", x="input", y="avg"),
+            op("square", "squared", x="delta"),
+            op("reduce_mean", "variance", x="squared", axes="axes", keep_dims="keep"),
+            op("add", "regularized", x="variance", y="epsilon"),
+            op("sqrt", "std", x="regularized"),
+            op("real_div", "out", x="delta", y="std"),
+        ]
+
+    def literal(self, name, ty, value):
+        constant = parse(f"tensor<{ty}> {name} = const()[val = tensor<{ty}>({value})];")
+        self.types.update(constant[1])
+        self.constants[name] = constant
+
+    def converted(self, *extra):
+        from tools.EldenMetalNPU.runtime.mil_stages import attr
+        from tools.EldenMetalNPU.runtime.spatial_norm import fuse
+
+        return list(fuse(self.ops, self.constants, self.types, ["out", *extra], attr))
+
+    def test_reshape_preserves_groups_epsilon_and_output(self):
+        pre, norm, post = self.converted()
+        self.assertEqual(
+            [pre[0], norm[0], post[0]], ["reshape", "instance_norm", "reshape"]
+        )
+        self.assertEqual(pre[2]["x"], ["input"])
+        self.assertNotIn("spatial_norm_0", pre[1])
+        self.assertEqual(list(pre[1].values()), [("fp32", (3, 7, 45, 13))])
+        self.assertEqual(norm[2], {"x": list(pre[1]), "epsilon": ["epsilon"]})
+        self.assertEqual(post[2]["x"], list(norm[1]))
+        self.assertEqual(post[1], self.ops[-1][1])
+        self.assertIn(str(list(self.shape)), self.constants[post[2]["shape"][0]][3])
+
+    def test_external_consumers_and_exports_block_fusion(self):
+        for name in ("avg", "delta", "squared", "variance", "regularized", "std"):
+            self.assertEqual(self.converted(name), self.ops)
+        self.ops.append(
+            ("square", {"extra": self.types["delta"]}, {"x": ["delta"]}, "")
+        )
+        self.assertEqual(self.converted(), self.ops)
+        self.assertEqual(len(self.constants), 3)
+
+    def test_incompatible_statistics_are_untouched(self):
+        self.literal("axes", "int32, [3]", "[1, 2, 3]")
+        self.assertEqual(self.converted(), self.ops)
+        self.literal("axes", "int32, [3]", "[2, 3, 4]")
+        self.literal("keep", "bool, []", "false")
+        self.assertEqual(self.converted(), self.ops)
+        self.literal("keep", "bool, []", "true")
+        self.literal("epsilon", "fp32, []", "0x0p+0")
+        self.assertEqual(self.converted(), self.ops)
+        self.literal("epsilon", "fp32, []", "0x1p-12")
+        self.ops[-1][2]["x"] = ["input"]
+        self.assertEqual(self.converted(), self.ops)
+
+    def test_unsupported_precision_and_broadcast(self):
+        self.types["input"] = ("fp16", self.shape)
+        self.assertEqual(self.converted(), self.ops)
+        self.types["input"] = ("fp32", self.shape)
+        self.types["variance"] = ("fp32", (3, 1, 1, 1, 1))
+        self.assertEqual(self.converted(), self.ops)

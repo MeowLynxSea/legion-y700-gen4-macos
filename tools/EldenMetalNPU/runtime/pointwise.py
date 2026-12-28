@@ -11,7 +11,7 @@ as conv. No slicing through the reduction dimension.
 import itertools
 import json
 import math
-from collections import Counter
+from collections import Counter, defaultdict
 
 
 def projection(inputs, output, types, literals):
@@ -66,7 +66,26 @@ def projection(inputs, output, types, literals):
     return b, h, r, m, c
 
 
-def lower(graph, types, attribute, *, workspace=64 << 20):
+def last_consumer(graph, exports):
+    """Pin exported tensors and extend views through all downstream aliases."""
+    last = dict.fromkeys(exports, len(graph))
+    # Only a known materializing consumer terminates an alias chain.
+    # Treat unknown operations like views, even across multiple outputs.
+    materializes = {"conv", "linear", "matmul", "add", "mul", "sub", "einsum"}
+    for pos in range(len(graph) - 1, -1, -1):
+        op, outputs, refs, _ = graph[pos]
+        end = pos
+        if op not in materializes:
+            end = max(
+                (last.get(name, len(graph)) for name in outputs), default=len(graph)
+            )
+        for args in refs.values():
+            for name in args:
+                last[name] = max(last.get(name, pos), end)
+    return last
+
+
+def lower(graph, types, attribute, *, workspace=64 << 20, exports=None):
     """Work on SSA operations. Never change a user-visible stage interface."""
     used = set(types)
     types = types.copy()
@@ -80,6 +99,9 @@ def lower(graph, types, attribute, *, workspace=64 << 20):
         ref for _, _, inputs, _ in graph for args in inputs.values() for ref in args
     )
     serial = itertools.count()
+    # Without an explicit stage interface assume all results escape.
+    last = last_consumer(graph, exports) if exports is not None else {}
+    releases = defaultdict(int)
 
     def fresh():
         while True:
@@ -115,7 +137,8 @@ def lower(graph, types, attribute, *, workspace=64 << 20):
             raise ValueError("reshape volume")
         return one("reshape", shape, x=[x], shape=const(list(shape)))
 
-    for item in graph:
+    for pos, item in enumerate(graph):
+        workspace += releases.pop(pos, 0)
         op, outputs, refs, attrs = item
         out = next(iter(outputs))
         if op == "constexpr_lut_to_dense" and not refs and len(outputs) == 1:
@@ -167,6 +190,13 @@ def lower(graph, types, attribute, *, workspace=64 << 20):
             result.append(item)
             continue
         workspace -= temp
+        # This is a bound on additional live layout tensors in SSA
+        # order, not on the compiler's heap. An operation must fit with
+        # its inputs still live. Each shared transpose is charged once.
+        if last:
+            if x not in matrices:
+                releases[last[x] + 1] += 2 * rows * c
+            releases[last.get(out, len(graph)) + 1] += 2 * rows * m
         # Share one spatial permutation among sibling projections.
         if x not in matrices:
             nhwc = permutations.get(x)
