@@ -87,6 +87,7 @@ void vectorTrial(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Submi
     }
 }
 #endif
+#include "BandQueue.inc"
 template<class Submit>
 bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,ReuseScope &reuse,size_t pos,Submit submit,const unsigned &companions) {
     if (busy.test_and_set(std::memory_order_acquire)) return false;
@@ -97,6 +98,10 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
     const int state=p.qualification->load();
     unsigned n=s.packets;
     if (!n || n>ELDEN_QSLOTS || state<0 || !dma.queued || disabled) return false;
+    if (p.bands>1) {
+        reuse={};
+        return executeBands(s,gpu,queue,submit,dma);
+    }
 #ifdef ELDEN_NPU_RELEASE
     if (!dma.begin(n)) return false;
 #endif

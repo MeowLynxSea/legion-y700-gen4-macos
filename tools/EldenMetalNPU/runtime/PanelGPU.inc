@@ -224,35 +224,63 @@ static void prepareConversion(Recording &rec,Segment &s,const StageArguments &or
         } else if (!vectorTest && !s.balance->whole(p,count)) s.balance->trim(p,count);
         s.packets=count;
     }
-    s.conversion=rec.upkeep.allocate(32*count+count*p.rows*16);
-    const uint64_t stats=s.conversion.address+32*count;
+    // A command per phase, not per slot, for a tall dense grid. Slots
+    // are overwritten only after the previous store barrier. The complete
+    // per-band error record stays live until the host checks the last fence.
+    const unsigned records=count*p.bands;
+    s.conversion=rec.upkeep.allocate(records*(32+p.rows*16));
+    const uint64_t stats=s.conversion.address+32*records;
+    auto gpu=rec.device->_gpu;
+    auto begin=[&]() -> VkCommandBuffer {
+        auto cb=adreno::begin(gpu,VK_COMMAND_BUFFER_LEVEL_PRIMARY,nullptr);
+        if (!cb) {rec.failWithoutMemoryFor(@"DMA conversion");return cb;}
+        rec.upkeep.retain(cb);
+        return cb;
+    };
+    auto finish=[&](VkCommandBuffer cb) {
+        if (cb && vkEndCommandBuffer(cb)!=VK_SUCCESS) rec.failWithoutMemoryFor(@"DMA commands");
+    };
+    if (p.bands>1) {
+        for (unsigned b=0;b<p.bands;b++) {
+            s.prepares[b]=begin();
+            s.stores[b]=begin();
+            s.checks[b]=begin();
+            if (!s.prepares[b] || !s.stores[b] || !s.checks[b]) {s.packets=0;return;}
+        }
+    }
     for (unsigned slot=0;slot<count;slot++) {
         const unsigned parts=Balance::chunks(p);
         unsigned first=p.first+slot/parts*tile, offset=slot%parts*tile;
         unsigned kt=queue ? std::min(tile,p.depth-offset)/32 : 32;
         unsigned nt=queue ? (std::min(tile,p.columns-first)+31)/32 : 32;
         unsigned mt=queue ? (p.rows+31)/32 : 16;
-        const bool repeat=queue && parts==1 && slot!=0 && !elden::repack();
+        const bool repeat=queue && p.bands==1 && parts==1 && slot!=0 && !elden::repack();
         s.geometry[slot]=eldenTilePlan(mt,nt,kt) | (repeat ? ELDEN_QREUSE : 0);
-        auto gpu=rec.device->_gpu;
-        auto encode=[&](bool write,bool skipX=false,bool skipW=false) {
+        auto encode=[&](bool write,bool skipX=false,bool skipW=false,
+                        VkCommandBuffer target=nullptr,unsigned band=0,bool check=false) {
+            const unsigned recordIndex=band*count+slot;
             const unsigned xt=skipX ? 0 : mt*kt;
-            const uint32_t limits[]={p.rows,p.columns,p.depth,first,p.gpuColumns,p.scalar,
-                                     p.rowBase ? 3u : p.halfOutput ? 2u : unsigned(p.format),offset,parts,kt,nt,xt};
+            const unsigned witness=check ? p.rows : band ? 0u : p.gpuColumns;
+            const uint32_t limits[]={p.rows,p.columns,p.depth,first,witness,p.scalar,
+                                     p.splitRows() ? 3u : p.halfOutput ? 2u : unsigned(p.format),offset,parts,kt,nt,xt};
             auto config=rec.upkeep.copy(limits,sizeof limits);
             auto pipe=write ? transfer.store : transfer.pack;
-            auto cb=adreno::begin(gpu,VK_COMMAND_BUFFER_LEVEL_PRIMARY,nullptr);
-            if (!cb) {rec.failWithoutMemoryFor(@"DMA conversion");return cb;}
-            rec.upkeep.retain(cb);
+            auto cb=target ? target : begin();
+            if (!cb) return cb;
             StageArguments args=original;
+            // The canonical arguments start at rowBase. Derive both the
+            // pack address and the independent witness from this band.
+            const auto &x=original.buffer(2),&y=original.buffer(3);
+            const uint64_t dx=2ull*band*p.rows*p.depth,dy=2ull*band*p.rows*p.columns;
+            if (!write && band) args.setAddress(x.address()+dx,x.bytes()-dx,2);
             args.setAddress(config.address,sizeof limits,0);
             unsigned base=write ? slot-slot%parts : slot;
             args.setAddress(transfer.packet.gpuAddress+base*ELDEN_DMA_BYTES,
                             ELDEN_DMA_BYTES*(write ? parts : 1),write ? 1 : 3);
             if (write) {
-                args.setAddress(original.buffer(3).address(),original.buffer(3).bytes(),2);
-                args.setAddress(stats+slot*p.rows*16,p.rows*16,3);
-                args.setAddress(original.buffer(2).address(),original.buffer(2).bytes(),4);
+                args.setAddress(y.address()+dy,y.bytes()-dy,2);
+                args.setAddress(stats+recordIndex*p.rows*16,p.rows*16,3);
+                args.setAddress(x.address()+dx,x.bytes()-dx,4);
                 args.setAddress(original.buffer(1).address(),original.buffer(1).bytes(),5);
             }
             shader::Grid grid{};
@@ -267,17 +295,27 @@ static void prepareConversion(Recording &rec,Segment &s,const StageArguments &or
             d.threadsPerThreadgroup[0]=write ? 32 : 128;
             d.threadsPerThreadgroup[1]=d.threadsPerThreadgroup[2]=1;
             d.threadgroupBytes=(pipe->_threadgroupBytes+15)&~15u;
-            uint64_t addr=s.conversion.address+32*slot+(write ? 16 : 0);
+            uint64_t addr=s.conversion.address+32*recordIndex+(write ? 16 : 0);
             adreno::writeTimestamp(cb,addr,false);
             adreno::dispatch(cb,d);
             adreno::writeTimestamp(cb,addr+8,true);
             Barrier all;
             all.add(everyUnit,everyUnit);
             record(cb,all);
-            if (vkEndCommandBuffer(cb)!=VK_SUCCESS) rec.failWithoutMemoryFor(@"DMA commands");
+            if (!target) finish(cb);
             return cb;
         };
-        if (queue) {
+        if (p.bands>1) {
+            for (unsigned b=0;b<p.bands;b++) {
+                // The DSP reads weights and writes only the disjoint output
+                // panel. Keep each packed weight for this dispatch alone.
+                encode(false,false,b!=0,s.prepares[b],b);
+                if ((slot+1)%parts==0) {
+                    encode(true,false,false,s.stores[b],b);
+                    encode(true,false,false,s.checks[b],b,true);
+                }
+            }
+        } else if (queue) {
             s.prepares[slot]=encode(false,repeat);
             if (!slot && parts==1 && !vectorTest && !elden::repack()) {
                 if (s.adjacent) s.reuseX=encode(false,true);
@@ -288,6 +326,9 @@ static void prepareConversion(Recording &rec,Segment &s,const StageArguments &or
             s.pack=encode(false);
             s.store=encode(true);
         }
+    }
+    if (p.bands>1) for (unsigned b=0;b<p.bands;b++) {
+        finish(s.prepares[b]);finish(s.stores[b]);finish(s.checks[b]);
     }
 }
 } // namespace elden::compute

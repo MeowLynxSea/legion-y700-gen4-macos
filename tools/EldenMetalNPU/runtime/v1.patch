@@ -255,7 +255,7 @@
      if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
      if (_arguments.changed()) _coded = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
      const uint32_t *size = asked.threadsPerThreadgroup;
-@@ -118,6 +140,250 @@
+@@ -118,6 +140,252 @@
          push(shader::recordAddressOffset(shader::Stage::Compute), written);
          _arguments.written();
      }
@@ -355,6 +355,8 @@
 +    // once, before allocating a prefix, query storage or any boundaries.
 +    // Rechecking later would advance the periodic trial counter twice.
 +    const unsigned arrayPackets=array ? _bound->_balance.partition(product) : 0;
++    if (arrayPackets && profile==Mode::Parallel && _serial && _indirect.entries().empty())
++        _bound->_balance.extendRows(product,arrayPackets);
 +#if ELDEN_UNIFIED_TRACE
 +    if (inspect && nd && !array && !w.base) {
 +        const auto &b=_arguments->buffer(29);
@@ -506,7 +508,7 @@
      adreno::dispatch(commands, dispatch);
  }
 
-@@ -153,6 +419,7 @@
+@@ -153,6 +421,7 @@
 
  // The command processor cannot divide a grid into threadgroups, so the GPU first writes a command from the arguments.
  void Dispatches::dispatchThreadsIndirect(uint64_t arguments) {
@@ -514,7 +516,7 @@
      if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
      AdrenoComputePipeline *fitting = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
      if (!(fitting = [fitting pipelineForCommandsIn:_recording])) return;
-@@ -209,6 +476,7 @@
+@@ -209,6 +478,7 @@
      return true;
  }
  bool Dispatches::execute(AdrenoIndirectCommands *commands, NSRange range) {
@@ -522,7 +524,7 @@
      if (![commands dispatches:range] || (commands->_inheritsPipeline && !_pipeline)) return false;
      const adreno::CommandRange some = {commands->_buffer->_address, commands->_layout.stride, uint32_t(range.location), uint32_t(range.length)};
      const shader::KernelPipeline *pipeline;
-@@ -216,6 +484,7 @@
+@@ -216,6 +486,7 @@
      return true;
  }
  bool Dispatches::execute(AdrenoIndirectCommands *commands, uint64_t range, AdrenoMemory *memory) {
@@ -530,7 +532,7 @@
      const NSRange all = NSMakeRange(0, commands.size);
      if (![commands dispatches:all] || (commands->_inheritsPipeline && !_pipeline)) return false;
      const shader::KernelPipeline *pipeline;
-@@ -227,11 +496,13 @@
+@@ -227,11 +498,13 @@
  // ---- order
 
  void Dispatches::use(AdrenoMemory *memory, bool written) {

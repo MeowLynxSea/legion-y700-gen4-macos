@@ -41,5 +41,9 @@ int main() {
     // Check an aligned row split and an incomplete group that must
     // retain its original dispatch. Each feed has an exact oracle.
     if (int rc=run(1536,640,640)) return rc;
+    // Multiple depth and column tiles with a partial GPU prefix, and a
+    // complete four-band run. Every scalar is compared on every feed.
+    if (int rc=run(1664,1152,1280)) return rc;
+    if (int rc=run(2048,1184,1088)) return rc;
     return run(1109,1152,1280);
 }

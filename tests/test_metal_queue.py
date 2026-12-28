@@ -61,6 +61,44 @@ class ResidentQueue(unittest.TestCase):
         with self.assertRaises(ValueError):
             match_kernel([sample.replace('140','139')], records)
 
+    def test_row_bands(self):
+        plan = 15 | (31 << 4) | (27 << 9)
+        lines = self.log[:3] + [
+            'LOAD 1024 1000 896 0 0 0 250 180 64 2',
+            'PHASE 8 80 100 410 435',
+            'SLOT 8 0 20 25 120 310 180 170 0 140 20 150 10 9700 9880 80',
+            'PHASE 9 600 620 875 900',
+            'SLOT 9 0 20 25 650 850 180 170 0 140 20 150 10 10200 10380 600',
+            'BANDS 8 bands=2 slots=1 gpu_rows=64 submits=4 prefix_us=290 convert_us=90 service_us=360 total_us=841',
+            'RING 8 2 1024 1000 896 64 1 1 110 400 310 910 921 11 0 0.0002 0.001',
+            f'TILES 8 0 {plan} {plan}',
+        ]
+        def replace(old, new):
+            return [s.replace(old, new) for s in lines]
+
+        follow = [s.replace(' 8 ', ' 10 ').replace(' 9 ', ' 11 ').replace('64 1 1 ', '64 0 1 ')
+                  for s in lines[3:]]
+        runs = check(lines + follow, 'parallel')
+        self.assertEqual([r[0].count for r in runs], [2, 2])
+        for a, b in [('SLOT 9 0', 'SLOT 9 1'), ('bands=2', 'bands=3'), ('gpu_rows=64', 'gpu_rows=70'),
+                     ('submits=4', 'submits=3'), ('service_us=360', 'service_us=361'),
+                     ('410 435', '395 420'), ('410 435', '590 615'), ('0.0002', 'nan'),
+                     (f'{plan} {plan}', f'{plan} {plan+16384}')]:
+            with self.subTest(field=a), self.assertRaises(ValueError):
+                check(replace(a, b) + follow, 'parallel')
+        with self.assertRaises(ValueError):
+            check([s for s in lines if not s.startswith('BANDS ')], 'parallel')
+        with self.assertRaises(ValueError):
+            check(self.log + [lines[8]], 'parallel')
+
+    def test_broker_is_explicit(self):
+        lines = [self.driver, 'DMA Metal ready=1 pack=1 store=1'] + self.log[3:]
+        self.assertEqual(len(check(lines, 'parallel', broker=True)), 2)
+        with self.assertRaises(ValueError):
+            check(lines, 'parallel')
+        with self.assertRaises(ValueError):
+            check(self.log, 'parallel', broker=True)
+
     def test_planes_and_tiles(self):
         plan = (431-1)//32 | (31 << 4) | (27 << 9)
         lines = self.log[:7]+[f'TILES 8 0 {plan}']+self.log[7:]+[f'TILES 9 16384 {plan+16384}']

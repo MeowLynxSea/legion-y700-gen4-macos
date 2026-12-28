@@ -73,6 +73,10 @@ tools/EldenMetalNPU/build/planeprobe
 
 同一个 Metal 设备还识别 [NDArray 的紧密 FP16 投影](runtime/NativeGrid.h)。以实际活动的读写掩码、常量来源、形状、转置与行跨度、缩放、网格及无别名的精确资源范围作为准入条件。当前实测覆盖 macOS 27.3 的一种绑定方式。其他框架版本、填充、广播、未知常量和不透明融合可能走原 GPU。应用仍通过 Core ML、MPSGraph 或 Metal 提交。系统不会将这个设备显示为 Apple Neural Engine。
 
+串行编码器上的紧密 FP16 长矩阵可用[连续行分块](runtime/BandQueue.inc)。调度器在一次直接分派内选择一至四个完整的 512 行块。每块的列和内积维度切分后须能放入四个槽。首次多块计算保留完整 GPU 结果，逐列块对照。通过后，GPU 仍负责未分配的前缀和额外 64 行校验。每个列块都检查非有限值，并在后续行块的原始输入上独立计算 8×8 参考值。校验失败会停用该管线的多块路径，已写回部分由完整 GPU 分派覆盖。首轮全量比对失败时直接保留 GPU 结果。
+
+每个槽在第一块准备权重，后续只装入新的激活。上一块写回与下一块准备同批提交，完成后才允许复用槽。权重复用只在本次分派内有效。调度器分别估算 GPU 前缀、DSP 服务、转换、栅栏及队列负载。仅首块可与 GPU 前缀重叠。短前缀只更新 DSP 速度，不外推完整 GPU 吞吐率。仅当预计用时比当前候选缩短超过 4% 时才增加行块。
+
 [独立 MPSGraph 程序](runtime/ArrayProbe.mm)仅使用公共 API，变化输入并逐元素检查。隔离构建可用 `driver.py --compare-npu ROOT OUT VULKAN BACKEND`。只在该测试构建中，用 `TEST_GPU_ONLY=1` 保持 SIMD 能力相同并禁止分工。设备加载器同时覆盖默认设备与枚举入口。发布构建不读取这一环境变量。
 
 大模型的内存占用还包括 Core ML 预先创建的图、常量和临时堆。底层 Metal 调度器无法释放上层仍拥有的堆。另提供显式选择的[离线分段器](runtime/mil_stages.py)。它只接受来自可信来源的、单一静态入口的 ios17 文本 MIL 子集，要求原始的 `weights/weight.bin` 和匹配的 Xcode 编译器、Python 3.11+、coremltools 的 protobuf 定义。转换前保留源包，在新目录生成同名测试副本。当前不支持动态形状、控制流、任意扩展常量格式或模型状态。
@@ -181,5 +185,7 @@ ELDEN_RESIDENT=1 ./dmaprobe
 )
 ELDEN_RESIDENT=1 ./dmaprobe stop
 ```
+
+经守护进程测试的隔离版可运行 `python3 -B runtime/check_queue.py parallel run.log --broker`。多行块的 `BANDS` 记录按行块校验槽号、GPU 写回顺序、下次准备时间、服务及转换耗时。每次分派只计一次 `ALLOC`，`SLOT` 条数包含首轮校验。该模式只验证客户端记录，不能单凭它确认 DMA 映射和内核归属。客户端序号从本连接的本地计数产生，内核序号跨客户端共享。另取内核采样，核验序号偏移、槽号、等待、耗时和 DSP 计算时长。直接映射的试验继续使用原检查器的默认模式。
 
 用 [检查器](runtime/check_queue.py) 对单次运行的标准错误和对应内核抽样执行 `python3 -B runtime/check_queue.py parallel run.log --kernel kernel.log`。常规 GPU 或没有 NPU 投递的生成测试用 `gpu`。独立故障探针 `./gridprobe` 和 `./planeprobe` 故意改变运算，预期日志含一次拒绝，必须另验所有输出。对照 `ELDEN_REPACK=1` 禁用输入复用，`ELDEN_NO_BATCH=1` 关闭批量分工，均不改变应用。

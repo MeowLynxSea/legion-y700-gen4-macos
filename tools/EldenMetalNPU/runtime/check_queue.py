@@ -39,6 +39,52 @@ class Slot:
 
 
 @dataclass(frozen=True)
+class Bands:
+    first: int
+    waves: int
+    slots: int
+    gpu_rows: int
+    submits: int
+    prefix: int
+    convert: int
+    service: int
+    total: int
+
+    @classmethod
+    def parse(cls, line):
+        match = re.fullmatch(
+            r'BANDS (\d+) bands=(\d+) slots=(\d+) gpu_rows=(\d+) submits=(\d+) '
+            r'prefix_us=(\d+) convert_us=(\d+) service_us=(\d+) total_us=(\d+)', line)
+        if not match:
+            raise ValueError('malformed row bands')
+        return cls(*map(int, match.groups()))
+
+    def verify(self, batch, slots, phases):
+        if not (self.first == batch.first and 2 <= self.waves <= 4 and 1 <= self.slots <= 4
+                and self.submits == self.waves+2 and batch.rows == 512*self.waves
+                and batch.gpu == 64 and self.gpu_rows >= 64 and not self.gpu_rows % 32
+                and self.gpu_rows-64+batch.rows <= 2048
+                and len(slots) == len(phases) == self.waves*self.slots
+                and abs(batch.end-batch.start-self.prefix) <= 1
+                and abs(batch.published-slots[0].prepared_at-self.total) <= 1
+                and sum(s.pack+s.store for s in slots) == self.convert
+                and sum(s.invalidate+s.panel+s.flush for s in slots) == self.service):
+            raise ValueError('inconsistent row bands')
+        # All columns in a wave must finish before the store. The next
+        # activation pack reuses the same addresses only after that store.
+        fence = 0
+        for i in range(0, len(slots), self.slots):
+            wave = slots[i:i+self.slots]
+            stores = [(p[3], p[4]) for p in phases[i:i+self.slots] if p[3]]
+            if (not stores or min(s.prepared_at for s in wave) < fence
+                    or min(a for a, _ in stores) < max(batch.end, max(s.received for s in wave))):
+                raise ValueError('premature row band reuse')
+            fence = max(b for _, b in stores)
+        if fence > batch.done:
+            raise ValueError('missing row band fence')
+
+
+@dataclass(frozen=True)
 class Batch:
     first: int
     count: int
@@ -58,21 +104,27 @@ class Batch:
     rms: float
     peak: float
 
-    def verify(self, policy, slots, phases, mode):
+    def verify(self, policy, slots, phases, mode, bands=None):
         if len(policy) != 10 or policy[:3] != [self.rows, self.cols, self.depth] or policy[-2:] != [self.gpu, self.count]:
             raise ValueError('unmatched scheduler choice')
         parts = (self.depth+1023)//1024
         panels = (self.cols-self.gpu+64+1023)//1024
-        if not (0 < self.rows <= 512 and 0 < self.depth <= 4096 and 0 < self.gpu < self.cols
-                and self.gpu % 64 == 0 and len(slots) == len(phases) == self.count == parts*panels
-                and 1 <= self.count <= 4 and self.start < self.end <= self.done <= self.published
+        waves = 1
+        if bands:
+            if mode != 'parallel':
+                raise ValueError('row bands outside parallel mode')
+            bands.verify(self, slots, phases)
+            waves = bands.waves
+        if not (0 < self.rows <= 512*waves and 0 < self.depth <= 4096 and 0 < self.gpu < self.cols
+                and self.gpu % 64 == 0 and len(slots) == len(phases) == self.count == parts*panels*waves
+                and 1 <= self.count <= 4*waves and self.start < self.end <= self.done <= self.published
                 and self.ready <= self.done and self.audit in (0, 1) and self.ok == 1
                 and 0 <= self.rms <= 0.001 and 0 <= self.peak < math.inf):
             raise ValueError(f'invalid split, timing or guard at {self.first}')
         for j, (s, phase) in enumerate(zip(slots, phases)):
             seq, a, b, c, d = phase
-            store = not self.audit and (j+1) % parts == 0
-            if not (seq == self.first+j == s.seq and j == s.index and a == s.prepared_at
+            store = (bands or not self.audit) and (j+1) % parts == 0
+            if not (seq == self.first+j == s.seq and j % (parts*panels) == s.index and a == s.prepared_at
                     and a < b <= s.sent < s.received <= self.published and abs(b-a-s.pack) <= 1
                     and 0 < s.work <= s.panel and s.latency >= s.wait >= s.sleep >= 0
                     and (s.dsp_end-s.dsp_start) % (1 << 32) == s.invalidate+s.panel+s.flush
@@ -94,11 +146,15 @@ def check_tiles(batch, fields, previous):
                  (keep == 32768 and (previous.count != 1 or previous.cols != batch.cols or
                                      previous.gpu != batch.gpu))):
         raise ValueError('invalid retention')
-    for i, plan in enumerate(plans):
+    banded = batch.rows > 512
+    if banded and keep:
+        raise ValueError('invalid band retention')
+    for j, plan in enumerate(plans):
+        i = j % (batch.count // (batch.rows // 512)) if banded else j
         cols = min(1024, batch.cols-batch.gpu+64-1024*(i//parts))
         depth = min(1024, batch.depth-1024*(i % parts))
-        geometry = (batch.rows-1)//32 | ((cols-1)//32 << 4) | ((depth-1)//32 << 9)
-        flags = (keep,) if not i else (0, 16384) if parts == 1 else (0,)
+        geometry = (min(512, batch.rows)-1)//32 | ((cols-1)//32 << 4) | ((depth-1)//32 << 9)
+        flags = (keep,) if not i or banded else (0, 16384) if parts == 1 else (0,)
         if plan not in [geometry | flag for flag in flags]:
             raise ValueError('bad tile plan')
 
@@ -132,7 +188,7 @@ def check_planes(lines):
     return runs
 
 
-def check(lines, mode):
+def check(lines, mode, *, broker=False):
     if not any(s.startswith('TEST Metal driver: ExperimentAdrenoDevice') for s in lines):
         raise ValueError('no trial driver')
     if any(s.startswith(('QUEUE fallback', 'UNIFIED ', 'DMA refused')) for s in lines):
@@ -140,6 +196,7 @@ def check(lines, mode):
     mapped = [s for s in lines if s.startswith('DMA mapped ')]
     alias = [s.strip() for s in lines if s.startswith('DMA Metal ')]
     batches, slots, phases, policy = [], [], [], []
+    bands = None
     planes = check_planes(lines)
     plane_iter = iter(planes)
     next_seq = start = None
@@ -163,6 +220,10 @@ def check(lines, mode):
             if policy:
                 raise ValueError('incomplete batch')
             policy = list(map(int, line.split()[1:]))
+        if line.startswith('BANDS '):
+            if bands:
+                raise ValueError('duplicate row bands')
+            bands = Bands.parse(line)
         if line.startswith('PHASE '):
             phases.append(list(map(int, line.split()[1:])))
         if line.startswith('SLOT '):
@@ -170,7 +231,8 @@ def check(lines, mode):
         if line.startswith('RING '):
             fields = line.split()[1:]
             batch = Batch(*map(int, fields[:-2]), *map(float, fields[-2:]))
-            batch.verify(policy, slots, phases, mode)
+            batch.verify(policy, slots, phases, mode, bands)
+            bands = None
             if next_seq is not None and batch.first != next_seq:
                 raise ValueError('nonconsecutive completion')
             if start is None:
@@ -178,7 +240,7 @@ def check(lines, mode):
             next_seq = batch.first + batch.count
             batches.append((batch, slots, phases, policy))
             slots, phases, policy = [], [], []
-    if slots or phases or policy or (tiled and tile_count != len(batches)):
+    if bands or slots or phases or policy or (tiled and tile_count != len(batches)):
         raise ValueError('truncated trace')
     if mode == 'gpu':
         if mapped or alias or batches or planes:
@@ -186,7 +248,12 @@ def check(lines, mode):
         return []
     if start is None or (batches and not batches[0][0].audit):
         raise ValueError('missing qualification')
-    if mapped != [f'DMA mapped bytes=16777216 prior={start-1}'] or alias != ['DMA Metal alias=1 pack=1 store=1']:
+    if broker:
+        # The daemon's sequence space is shared between clients. Client
+        # logs alone never prove the physical mapping or kernel identity.
+        if mapped or alias != ['DMA Metal ready=1 pack=1 store=1']:
+            raise ValueError('missing broker setup')
+    elif mapped != [f'DMA mapped bytes=16777216 prior={start-1}'] or alias != ['DMA Metal alias=1 pack=1 store=1']:
         raise ValueError('missing queue mapping')
     if (mode == 'audit') != (all(b.audit for b, *_ in batches) and all(p[2] for p in planes)):
         raise ValueError('unexpected audit or publication')
@@ -244,8 +311,11 @@ if __name__ == '__main__':
     parser.add_argument('mode', choices=['gpu', 'parallel', 'audit', 'serial'])
     parser.add_argument('log', type=Path)
     parser.add_argument('--kernel', type=Path)
+    parser.add_argument('--broker', action='store_true', help='verify a daemon client trace, without direct mapping proof')
     args = parser.parse_args()
-    result = check(args.log.read_text().splitlines(), args.mode)
+    if args.broker and args.kernel:
+        parser.error('broker kernel samples require an independently verified sequence offset')
+    result = check(args.log.read_text().splitlines(), args.mode, broker=args.broker)
     accepted = [(b, s) for b, slots, *_ in result if not b.audit for s in slots]
     print('batches', len(result), 'used_slots', len(accepted),
           'enclosed', sum(s.enclosed(b.start, b.end) for b, s in accepted),

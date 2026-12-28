@@ -98,8 +98,12 @@ struct Product {
     // A tall dense array retains a complete GPU prefix along Y. x and
     // y point to the suffix. Only that bounded suffix lives in DMA.
     unsigned rowBase=0;
-    unsigned gpuRows() const {return rowBase ? rowBase+group : rows;}
-    unsigned prefixGroupsInput() const {return rowBase ? gpuRows() : gpuColumns;}
+    // Multiple equal-height bands reuse the same packet addresses.
+    // A banded grid may start at row zero and still needs a Y witness.
+    unsigned bands=1;
+    bool splitRows() const {return rowBase || bands>1;}
+    unsigned gpuRows() const {return splitRows() ? rowBase+group : rows;}
+    unsigned prefixGroupsInput() const {return splitRows() ? gpuRows() : gpuColumns;}
     uint64_t elements() const { return uint64_t(rows)*(columns-gpuColumns); }
 };
 // A single bounded, process-local panel. Only the current retained
@@ -231,7 +235,7 @@ struct Balance {
         const auto pair=estimate.load(std::memory_order_relaxed);
         return {double(pair>>32),double(uint32_t(pair))};
     }
-    void sample(const Product &p,unsigned cols,uint64_t gpuUs,uint64_t serviceUs) {
+    void sample(const Product &p,unsigned cols,uint64_t gpuUs,uint64_t serviceUs,bool shortPrefix=false) {
         if (!gpuUs || !serviceUs || !cols) return;
         const Costs c=readCosts();
         auto smooth=[](double prior,double value) -> uint64_t {
@@ -247,7 +251,7 @@ struct Balance {
         // and keep the calibrated full-grid rate for the comparison.
         const bool witness=p.halfOutput && !p.rowBase && cols*4<p.columns;
         if (witness) witnessUs=unsigned(smooth(witnessUs.load(),double(gpuUs)));
-        const auto g=witness && c.gpu ? uint64_t(c.gpu) : smooth(c.gpu,gpuUs/Costs::volume(p,cols));
+        const auto g=(witness || shortPrefix) && c.gpu ? uint64_t(c.gpu) : smooth(c.gpu,gpuUs/Costs::volume(p,cols));
         const auto h=smooth(c.packet,double(serviceUs)/((p.depth+tile-1)/tile));
         estimate.store((g<<32)|h,std::memory_order_relaxed);
         skipped.store(0,std::memory_order_relaxed);
@@ -260,6 +264,69 @@ struct Balance {
     // The conversion runs on the GPU, so charge it even if the DSP is idle.
     std::atomic<unsigned> conversionUs{250},fenceUs{180},occupancy{0};
     static unsigned chunks(const Product &p) {return (p.depth+tile-1)/tile;}
+    // The ordinary suffix plan is always available. Extend it backwards
+    // only after validating the original full operand spans in arrayProduct.
+    // Measure one full GPU dispatch before using the first banded result.
+    std::atomic<int> bandsQualified{0};
+    std::atomic<unsigned> bandRate{0},bandOverhead{0};
+    unsigned rowBands(const Product &p,unsigned count) const {
+        if (!p.halfOutput || p.rows!=height || p.bands!=1 || p.rowBase<height ||
+            p.rowBase>3*height || p.rowBase%32 || p.first || !count || count>4 ||
+            // Each panel needs a complete independent 8-column check.
+            (p.columns%tile && p.columns%tile<8) ||
+            count!=chunks(p)*((p.columns+tile-1)/tile) || bandsQualified.load()<0)
+            return 1;
+        const unsigned limit=1+p.rowBase/height;
+        auto c=readCosts();
+        const unsigned measured=bandRate.load();
+        if (measured) c.gpu=measured;
+        if (!c.gpu || !c.packet) return limit;
+        // Only the first remote wave can hide behind the prefix. Further
+        // waves pay the observed round trip including pack, store and fence.
+        const double service=c.packet*(count+occupancy.load()/1000.);
+        const double overhead=std::max(double(bandOverhead.load()),
+            double(count)*conversionUs.load()+fenceUs.load());
+        unsigned result=1;
+        double best=0;
+        for (unsigned b=1;b<=limit;b++) {
+            Product local=p;
+            local.rows=p.rowBase-(b-1)*height+group;
+            const double prefix=c.duration(local,p.columns);
+            const double elapsed=std::max(prefix,service)+overhead+(b-1)*(service+overhead);
+            if (b==1 || elapsed<best*0.96) {result=b;best=elapsed;}
+        }
+        return result;
+    }
+    void extendRows(Product &p,unsigned count) const {
+        const unsigned b=rowBands(p,count);
+        if (b==1) return;
+        const unsigned rewind=(b-1)*height;
+        p.bands=b;
+        p.rowBase-=rewind;
+        if (p.x) p.x-=2ull*rewind*p.depth;
+        p.y-=2ull*rewind*p.columns;
+    }
+    void observeBands(const Product &p,bool audit,unsigned slots,uint64_t gpuUs,
+                      uint64_t service,uint64_t elapsed) {
+        if (!gpuUs || !service || !slots || !elapsed || p.bands<2) return;
+        Product local=p;
+        local.rows=audit ? p.rowBase+p.bands*height : p.gpuRows();
+        const unsigned parts=chunks(p);
+        if (audit || local.rows>=height) {
+            const double rate=gpuUs/Costs::volume(local,p.columns);
+            const double prior=bandRate.load();
+            bandRate=unsigned(std::clamp((prior ? 0.75*prior+0.25*rate : rate)+0.5,1.,1.e8));
+        }
+        // A short witness cannot predict full GPU throughput. The
+        // completed packets still measure the current DSP service rate.
+        sample(local,p.columns,gpuUs,service*parts/(slots*p.bands),local.rows<height);
+        if (audit) return;
+        const auto perBand=service/p.bands;
+        const auto critical=std::max(gpuUs,perBand)+(p.bands-1)*perBand;
+        const auto residual=elapsed>critical ? (elapsed-critical)/p.bands : 0;
+        const auto prior=bandOverhead.load();
+        bandOverhead=unsigned(std::min<uint64_t>(1000000,prior ? (3*prior+residual)/4 : residual));
+    }
     unsigned partition(Product &p) {
         unsigned k=chunks(p);
         auto costs=readCosts();
