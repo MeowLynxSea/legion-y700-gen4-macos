@@ -33,6 +33,10 @@ inline bool profileEligible(bool matrix) {
 // to the compositor, or to an application that didn't select the trial.
 enum class Mode { Default, GPU, Audit, Serial, Fixed, Parallel };
 inline Mode mode() {
+#ifdef ELDEN_ISOLATED_COMPARE
+    static const bool gpuOnly=std::getenv("TEST_GPU_ONLY")!=nullptr;
+    if (gpuOnly) return Mode::GPU;
+#endif
 #ifdef ELDEN_NPU_RELEASE
     // A root-owned listener is published only after a real queue self-test.
     // Never cache the setting for the lifetime of a Metal device.
@@ -90,6 +94,12 @@ struct Product {
     uint8_t *y;
     // Lifetime tied to the retained compute pipeline.
     std::atomic<int> *qualification;
+    bool halfOutput=false;
+    // A tall dense array retains a complete GPU prefix along Y. x and
+    // y point to the suffix. Only that bounded suffix lives in DMA.
+    unsigned rowBase=0;
+    unsigned gpuRows() const {return rowBase ? rowBase+group : rows;}
+    unsigned prefixGroupsInput() const {return rowBase ? gpuRows() : gpuColumns;}
     uint64_t elements() const { return uint64_t(rows)*(columns-gpuColumns); }
 };
 // A single bounded, process-local panel. Only the current retained
@@ -246,6 +256,22 @@ struct Balance {
     unsigned partition(Product &p) {
         unsigned k=chunks(p);
         auto costs=readCosts();
+        if (p.halfOutput) {
+            // Dense half outputs support either a whole grid or a row
+            // suffix. Do not price a column split that cannot be encoded.
+            const unsigned count=k*((p.columns+tile-1)/tile);
+            if (count>4 || p.first) return 0;
+            if (mode()==Mode::Parallel && costs.gpu && costs.packet) {
+                Product full=p,local=p;
+                full.rows+=p.rowBase;
+                local.rows=p.gpuRows();
+                double prefix=costs.duration(local,p.rowBase ? p.columns : group);
+                double remote=(count+occupancy.load()/1000.)*costs.packet;
+                double total=std::max(prefix,remote)+count*double(conversionUs.load())+fenceUs.load();
+                if (total>=costs.duration(full,p.columns)*0.98 && skipped.fetch_add(1)%32!=31) return 0;
+            }
+            return count;
+        }
         // Audit the widest admissible suffix, including every inner
         // panel. Serial is the same assignment without GPU overlap.
         if (mode()==Mode::Audit || mode()==Mode::Serial || !costs.packet || !costs.gpu) {
@@ -273,6 +299,17 @@ struct Balance {
         p.first=first;
         p.gpuColumns=first+group;
         return count*k;
+    }
+    // Retain a full HMX result when its measured cost leaves headroom
+    // for a GPU verification group and queue jitter. Keep partial splits
+    // available when compute or transport has become the bottleneck.
+    bool whole(const Product &p,unsigned count) const {
+        if (!count || p.first || count!=chunks(p)*((p.columns+tile-1)/tile)) return false;
+        const auto c=readCosts();
+        if (!c.gpu || !c.packet) return false;
+        double service=(count+occupancy.load()/1000.)*c.packet;
+        double time=std::max(c.duration(p,group),service)+count*double(conversionUs.load())+fenceUs.load();
+        return time<c.duration(p,p.columns)*0.80;
     }
     // Shorten the last packet in units of one GPU threadgroup. Only use
     // idle prefix time, with headroom for jitter as the suffix gets cheaper.
@@ -530,3 +567,6 @@ struct Comparison {
 } // namespace elden::compute
 #include "Planes.h"
 #include "NativeGrid.h"
+#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
+#include "Graph.h"
+#endif

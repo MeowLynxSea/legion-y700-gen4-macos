@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 namespace elden::compute {
-// Describe a direct grid in logical output coordinates. A prefix may
-// cut only the column axis, never a partial group. Compact descriptors
+// Describe a direct grid in logical output coordinates. A prefix ends
+// on a complete group along a single axis. Compact descriptors
 // are accepted only for unpadded, exactly sized half/float operands.
 struct NativeGrid {
     unsigned axis=1, width=group;
@@ -29,6 +29,54 @@ inline bool nativeGrid(const Layout &l,unsigned gx,unsigned gy,NativeGrid &g) {
     // Exact coverage makes the cut unambiguous even for SIMD microtiles.
     if (m%gy || n%gx || m/gy>64 || n/gx>group || group%(n/gx)) return false;
     g={0,n/gx,true};
+    return true;
+}
+// A GPU-only input is read by the adjacent conversion kernel and never
+// dereferenced by the host. Validate its complete device range and both
+// disjoint bindings. Owner, storage and ordering are checked by the encoder.
+struct PrivateInput {
+    uint64_t address=0,bytes=0,weight=0,output=0;
+    bool valid(uint64_t nx,uint64_t nw,uint64_t ny) const {
+        auto separate=[&](uint64_t b,uint64_t n) {
+            if (!b || b>UINT64_MAX-n) return false;
+            return address<b ? b-address>=nx : address-b>=n;
+        };
+        return address && !(address&1) && nx==bytes && address<=UINT64_MAX-nx &&
+            separate(weight,nw) && separate(output,ny);
+    }
+};
+// Dense NDArray direct grid. Read only the active Metal bindings
+// used by this pipeline variant. The descriptor is untrusted. Unknown
+// strides, broadcasting, beta, padding or auxiliary outputs stay on GPU.
+inline bool arrayProduct(const uint32_t (&d)[25],Span w,Span x,Span y,
+                         unsigned gx,unsigned gy,NativeGrid &grid,Product &p,PrivateInput input={}) {
+    const unsigned m=d[0],n=d[1],k=d[2];
+    if (m<=group || m>4*tile || !n || n>4*height || !k || k>4*tile || k%32 ||
+        uint64_t(n)*m*k<(1ull<<25) || ((m+tile-1)/tile)*((k+tile-1)/tile)>4 ||
+        gx!=(m+group-1)/group || (gy!=(n+31)/32 && gy!=(n+63)/64)) return false;
+    const unsigned bytes=n*m*2;
+    const uint32_t expected[]={m,n,k,1,2*k,2*k,2*m,2*m,0,0,bytes,bytes,
+        0x3f800000,0,1,0,0,bytes,bytes,1,1,0,0,1,k};
+    if (memcmp(d,expected,sizeof d) || w.bytes!=2ull*m*k || y.bytes!=bytes ||
+        !w.covers(w.bytes) || !y.covers(y.bytes) || uintptr_t(w.base)%2 || uintptr_t(y.base)%4 ||
+        !apart(w.base,w.bytes,y.base,y.bytes)) return false;
+    if (x.base) {
+        if (x.bytes!=2ull*n*k || !x.covers(x.bytes) || uintptr_t(x.base)%2 ||
+            !apart(w.base,w.bytes,x.base,x.bytes) || !apart(x.base,x.bytes,y.base,y.bytes)) return false;
+    } else if (x.bytes || !input.valid(2ull*n*k,w.bytes,y.bytes)) return false;
+    // Split long matrices along rows without materializing graph-level
+    // splits, duplicate weights or concatenations. The first 64 rows
+    // of the tail are an independent witness produced by both devices.
+    const unsigned stride=gy==(n+31)/32 ? 32 : 64;
+    // Some edge kernels remap partial groups. Shrinking their grid
+    // changes which rows they write. Preserve the complete GPU dispatch.
+    if (n>height && n%stride) return false;
+    const unsigned base=n>height ? n-height : 0;
+    if (base && (base+group>=n || uint64_t(n-base-group)*m*k<(1ull<<25))) return false;
+    grid=base ? NativeGrid{1,stride,true} : NativeGrid{0,group,true};
+    p={n-base,m,k,0,group,Format::Half,2,2*k,static_cast<uint8_t *>(w.base),
+        x.base ? static_cast<uint8_t *>(x.base)+2ull*base*k : nullptr,
+        static_cast<uint8_t *>(y.base)+2ull*base*m,nullptr,true,base};
     return true;
 }
 } // namespace elden::compute

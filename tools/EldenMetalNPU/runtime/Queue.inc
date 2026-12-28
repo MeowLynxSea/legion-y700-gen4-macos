@@ -5,7 +5,8 @@ namespace elden::compute {
 static std::atomic_flag busy=ATOMIC_FLAG_INIT;
 static bool disabled=false;
 static uint64_t generation=0;
-struct Guard { ~Guard(){busy.clear(std::memory_order_release);} };
+static void releaseProducer();
+struct Guard { ~Guard(){releaseProducer();} };
 #ifdef ELDEN_NPU_RELEASE
 // Protected by busy. Never hold a resource or a second arena alive.
 static WeightMemo weights;
@@ -20,8 +21,15 @@ static bool sameOwner(id resource,uint64_t connection) {
     }
     return true;
 }
+#include "Layers.inc"
 #include "VectorQueue.inc"
 #endif
+static void releaseProducer() {
+#ifdef ELDEN_NPU_RELEASE
+    if (pressure.load()) layers.clear();
+#endif
+    busy.clear(std::memory_order_release);
+}
 struct ReuseScope {
     const Segment *previous=nullptr;
     size_t next=0;
@@ -138,15 +146,23 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
                     p.columns-p.first,p.depth,unsigned(p.format)};
     bool checked=false;
     uint64_t checkUs=0;
-    if (cacheable && sameOwner(s.weightOwner,dma.session) && !retained &&
-        weights.ready && weights.candidate(view,stamp)) {
+    LayerCache::Entry *layer=nullptr;
+    bool local=false;
+    if (cacheable && !retained) {
+        memoryWatch();
+        local=sameOwner(s.weightOwner,dma.session) && weights.ready && weights.candidate(view,stamp);
+        layer=layers.lookup(s.weightOwner,view,stamp,dma.session);
+        if (local) layer=nullptr;
+    }
+    if (local || (layer && layer->data)) {
         last=submit(s.reuseW);
         if (!join(last)) return abort();
         const auto checkStart=mach_absolute_time();
         checked=true;
-        packed=weights.matches(view,stamp,dma.payload(3));
+        packed=local ? weights.matches(view,stamp,dma.payload(3)) :
+                       layers.restore(*layer,view,s,dma);
         checkUs=micros(mach_absolute_time()-checkStart);
-        if constexpr (traceQueue) fprintf(stderr,"CACHE matrix hit=%d bytes=%zu check_us=%llu\n",packed,view.size(),checkUs);
+        if constexpr (traceQueue) fprintf(stderr,layer ? "LAYER hit=%d bytes=%zu check_us=%llu\n" : "CACHE matrix hit=%d bytes=%zu check_us=%llu\n",packed,view.size(),checkUs);
     }
 #endif
     // Enqueue the next GPU conversion before waiting for the previous
@@ -202,7 +218,8 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
             double diff=0,norm=0;
             for (unsigned i=0;i<p.rows;i++)
                 for (unsigned col=begin;col<end;col++) {
-                    double ref=read<float>(p.y+4*(size_t(i)*p.columns+col));
+                    const size_t ix=size_t(i)*p.columns+col;
+                    double ref=p.halfOutput ? double(read<Half>(p.y+2*ix)) : read<float>(p.y+4*ix);
                     float value=0;
                     for (unsigned l=j+1-parts;l<=j;l++) value+=float(buf[l]->output[eldenTileIndex(i,col-begin,eldenTileCols(s.geometry[l]))]);
                     double d=std::abs(ref-value);
@@ -237,10 +254,10 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
     if (!valid) *p.qualification=-1;
     else if (audit) *p.qualification=1;
 #ifdef ELDEN_NPU_RELEASE
-    if (valid && cacheable) {
+    if (valid && cacheable && !retained) {
         const auto begin=mach_absolute_time();
-        bool unchanged=retained==ELDEN_QSAME_W && weights.ready && weights.candidate(view,stamp);
-        weights.observe(view,stamp,dma.payload(3),packed || unchanged);
+        if (layer && !packed) layers.save(*layer,view,s,dma);
+        weights.observe(view,stamp,dma.payload(3),local && packed);
         checkUs+=micros(mach_absolute_time()-begin);
     }
 #endif
@@ -275,6 +292,7 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
             v[j][4],v[j][5],v[j][6],v[j][7],v[j][8],v[j][9],micros(adreno::hostTime(gpu,t[0])));
     }
 #ifdef ELDEN_NPU_RELEASE
+    if (valid && layer) layers.account(*layer,packed,packUs,checkUs);
     if (valid && cacheable && !retained && weights.account(checked,packed,packUs,checkUs)) {
         if constexpr (traceQueue) fprintf(stderr,"CACHE backoff bytes=%zu\n",view.size());
     }
@@ -283,7 +301,9 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
         const auto elapsed=micros(end-std::min(a,start[0]));
         auto critical=std::max(micros(z-a),service)+convert;
         sync=elapsed>critical ? elapsed-critical : 0;
-        s.balance->sample(p,audit?p.columns:p.gpuColumns,micros(z-a),service*parts/n);
+        Product measured=p;
+        measured.rows=audit ? p.rowBase+p.rows : p.gpuRows();
+        s.balance->sample(measured,(audit || p.rowBase) ? p.columns : p.gpuColumns,micros(z-a),service*parts/n);
         // The first submit never waits for an older panel. Estimate
         // additional pressure from the observed producer and consumer
         // intervals. Do not count a completed result waiting for the host.
@@ -299,6 +319,8 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
     if constexpr (traceQueue) fprintf(stderr,"RING %llu %u %u %u %u %u %u %u %llu %llu %llu %llu %llu %llu %llu %.8g %.8g\n",
         first,n,p.rows,p.columns,p.depth,p.gpuColumns,unsigned(audit),unsigned(valid),micros(a),micros(z),
         micros(ready),micros(done),micros(end),sync,queued,rms,peak);
+    if constexpr (traceQueue) fprintf(stderr,"ALLOC %s\n",
+        audit || !valid ? "gpu" : p.first || p.rowBase ? "split" : "whole");
     if (valid && parts==1) reuse={&s,pos+2,stamp};
     if constexpr (traceQueue) fprintf(stderr,"TILES %llu %u",first,retained);
     for (unsigned j=0;j<n;j++) if constexpr (traceQueue) fprintf(stderr," %u",s.geometry[j] | (j ? 0 : retained));

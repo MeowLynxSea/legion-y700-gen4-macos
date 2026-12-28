@@ -26,38 +26,45 @@
      uint32_t _imageblockBytes;                         // of a pixel
 --- a/driver/Arguments.h
 +++ b/driver/Arguments.h
-@@ -38,22 +38,27 @@
+@@ -38,22 +38,32 @@
  public:
      // The callers see to it that the objects live, so the table holds plain pointers.
      void setBuffer(AdrenoBuffer *_Nullable buffer, NSUInteger offset, NSUInteger index, NSUInteger stride = 0) {
 +        if (!index) { hasLayout=false; vectorAddress=0; }
++        if (index==26) shapeAddress=0;
          _buffers[index] = buffer ? BoundBuffer{buffer->_address, buffer->_length, offset, buffer->_memory, uint32_t(stride)} : BoundBuffer{};
          _version++;
      }
      void setAddress(uint64_t address, uint64_t bytes, NSUInteger index, NSUInteger stride = 0) {
 +        if (!index) { hasLayout=false; vectorAddress=0; }
++        if (index==26) shapeAddress=0;
          _buffers[index] = {address, bytes, 0, nil, uint32_t(stride)};
          _version++;
      }
      void setStructure(AdrenoAccelerationStructure *_Nullable structure, NSUInteger index) {
 +        if (!index) { hasLayout=false; vectorAddress=0; }
++        if (index==26) shapeAddress=0;
          _buffers[index] = structure ? BoundBuffer{structure->_address, structure->_size, 0, structure->_memory} : BoundBuffer{};
          _version++;
      }
      void setBufferOffset(NSUInteger offset, NSUInteger index) {
 +        if (!index) { hasLayout=false; vectorAddress=0; }
++        if (index==26) shapeAddress=0;
          _buffers[index].offset = offset;
          _version++;
      }
      void setStride(NSUInteger stride, NSUInteger index) {
 +        if (!index) { hasLayout=false; vectorAddress=0; }
++        if (index==26) shapeAddress=0;
          _buffers[index].stride = uint32_t(stride);
          _version++;
      }
-@@ -68,6 +73,20 @@
+@@ -68,6 +78,22 @@
      }
 
      const BoundBuffer &buffer(unsigned index) const { return _buffers[index]; }
++    uint32_t shape[25]{};
++    uint64_t shapeAddress=0;
 +    uint32_t extents[3]{};
 +    bool compact=false;
 +    uint32_t vectorArgs[28]{};
@@ -77,11 +84,16 @@
 
 --- a/driver/ComputeEncoder.mm
 +++ b/driver/ComputeEncoder.mm
-@@ -67,6 +67,7 @@
+@@ -67,6 +67,12 @@
  }
  - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
      _dispatches->arguments.setAddress(_recording->upkeep.copy(bytes, length).address, length, index);
 +    if (!index) _dispatches->arguments.constants(bytes,length);
++    if (index==26) {
++        auto &args=_dispatches->arguments;
++        args.shapeAddress=length==sizeof args.shape ? args.buffer(index).address() : 0;
++        if (args.shapeAddress) memcpy(args.shape,bytes,length);
++    }
  }
  - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
      AdrenoTexture *bound = (AdrenoTexture *)texture;
@@ -124,7 +136,7 @@
  #include <initializer_list>
  #include <memory>
  #include <os/lock.h>
-@@ -22,12 +23,48 @@
+@@ -22,12 +23,49 @@
      QueueCall _Nullable call;                          // before all of it
      VkCommandBuffer _Nullable commands;
      std::vector<adreno::EventPoint> waits, signals;
@@ -136,6 +148,7 @@
 +    __unsafe_unretained id _Nullable weightOwner=nil;
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +    elden::compute::Comparison comparison{};
++    elden::compute::GraphNode graph{};
 +#ifdef ELDEN_NPU_RELEASE
 +    struct Vector {
 +        elden::compute::VectorDecision *_Nullable decision=nullptr;
@@ -241,7 +254,7 @@
      if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
      if (_arguments.changed()) _coded = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
      const uint32_t *size = asked.threadsPerThreadgroup;
-@@ -118,6 +140,104 @@
+@@ -118,6 +140,209 @@
          push(shader::recordAddressOffset(shader::Stage::Compute), written);
          _arguments.written();
      }
@@ -251,11 +264,26 @@
 +    // dynamic strides and tile data must keep their original dispatch.
 +    // The table holds unsafe unretained pointers. Do not inspect any
 +    // stale bindings outside the pipeline's active resource mask.
-+    const bool matrix=_arguments->hasLayout && used.buffers==15 && used.writtenBuffers==8 &&
++    const bool nd=used.buffers==((1u<<29)|(1u<<28)|(1u<<26)|(1u<<23)|(1u<<2)) &&
++        used.writtenBuffers==(1u<<2) && dispatch.threadgroups[2]==1 &&
++        _arguments->shapeAddress && _arguments->shapeAddress==_arguments->buffer(26).address() &&
++        _arguments->buffer(26).bytes()==sizeof _arguments->shape && !_arguments->buffer(26).memory &&
++        elden::ringRequested();
++    const bool matrix=(nd || (_arguments->hasLayout && used.buffers==15 && used.writtenBuffers==8)) &&
 +        !used.textures[0] && !used.textures[1] && !used.samplers && !used.buffersApart &&
-+        used.threadgroupBuffers<=1 && !indirect && !dispatch.indirect && !dispatch.threadsPerGrid[0];
++        (nd || used.threadgroupBuffers<=1) && !indirect && !dispatch.indirect && !dispatch.threadsPerGrid[0];
 +    const bool eligible=!_region && !hasImageblock && !used.strides && !used.readsTiles && !used.readsPositions &&
 +                        _indirect.entries().empty() && !indirect && !dispatch.indirect;
++#ifdef ELDEN_UNIFIED_TRACE
++    // Classify the admission gates without logging addresses or operands.
++    // Do not access unused bindings: they may already have been released.
++    static std::atomic<unsigned> samples{0};
++    if (samples.fetch_add(1,std::memory_order_relaxed)<24)
++        fprintf(stderr,"ADMIT layout=%u vector=%u mask=%x writes=%x textures=%u eligible=%u matrix=%u\n",
++            unsigned(_arguments->hasLayout),unsigned(!!_arguments->vectorAddress),
++            unsigned(used.buffers),unsigned(used.writtenBuffers),
++            unsigned(!!(used.textures[0] || used.textures[1])),unsigned(eligible),unsigned(matrix));
++#endif
 +    const auto profile=eligible && profileEligible(matrix) ? mode() : Mode::Default;
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +#ifdef ELDEN_NPU_RELEASE
@@ -276,12 +304,37 @@
 +    // joins before its result is exposed. Aliased spans are ineligible.
 +    const bool inspect=matrix && profile!=Mode::Default && profile!=Mode::GPU;
 +    auto view=[&](unsigned i){return inspect ? sharedSpan(_arguments->buffer(i)) : Span{};};
-+    auto w=view(1),x=view(2),y=view(3);
++    auto w=view(nd ? 29 : 1),x=view(nd ? 28 : 2),y=view(nd ? 2 : 3);
 +    Layout layout=_arguments->layout;
 +    NativeGrid grid{};
 +    Planes planes{};
 +    Product product{};
-+    if (inspect &&
++    PrivateInput privateX{};
++    if (inspect && nd && !x.base && w.base && y.base && _serial && _indirect.entries().empty()) {
++        // No host mapping or graph motion. Keep the same GPU resource
++        // alive across preparation, the witness and the final join.
++        const auto &arg=_arguments->buffer(28);
++        const auto &weight=_arguments->buffer(29), &out=_arguments->buffer(2);
++        AdrenoMemory *mem=arg.memory;
++        if (mem && mem!=weight.memory && mem!=out.memory && !mem->_surface && !mem->_sparse &&
++            !mem->_memoryless && !mem->_givenUp && !mem->_allocation.contents &&
++            !arg.stride && arg.offset<arg.length && arg.start>=mem->_allocation.address &&
++            arg.length<=mem->_allocation.bytes && arg.start-mem->_allocation.address<=mem->_allocation.bytes-arg.length &&
++            arg.start<=UINT64_MAX-arg.length)
++            privateX={arg.address(),arg.bytes(),weight.address(),out.address()};
++    }
++    const bool array=inspect && nd && _bound->_qualification.load()>=0 &&
++        arrayProduct(_arguments->shape,w,x,y,dispatch.threadgroups[0],dispatch.threadgroups[1],grid,product,privateX);
++    // A rejected array stays on the current GPU command buffer. Decide
++    // once, before allocating a prefix, query storage or any boundaries.
++    // Rechecking later would advance the periodic trial counter twice.
++    const unsigned arrayPackets=array ? _bound->_balance.partition(product) : 0;
++#if ELDEN_UNIFIED_TRACE
++    if (nd) fprintf(stderr,"ARRAY %u %u %u %llu %llu %llu grid=%u,%u eligible=%u packets=%u accepted=%u\n",
++        _arguments->shape[0],_arguments->shape[1],_arguments->shape[2],w.bytes,privateX.address ? privateX.bytes : x.bytes,y.bytes,
++        dispatch.threadgroups[0],dispatch.threadgroups[1],unsigned(inspect),arrayPackets,unsigned(array));
++#endif
++    if (arrayPackets || (inspect && !nd &&
 +        (!_arguments->compact || denseLayout(_arguments->extents,w,x,y,layout)) &&
 +        nativeGrid(layout,dispatch.threadgroups[0],dispatch.threadgroups[1],grid) &&
 +        ((dispatch.threadgroups[2]==1 && _bound->_qualification.load()>=0 &&
@@ -290,15 +343,22 @@
 +         || (!grid.compact && elden::ringRequested() && elden::batchAllowed() && _indirect.entries().empty() &&
 +             planeLayout(layout,w,x,y,dispatch.threadgroups[0],dispatch.threadgroups[1],
 +                         dispatch.threadgroups[2],planes) && _bound->_planeCosts[planes.kind()].assign(planes))
-+         )) {
++         ))) {
 +        // Only pair consecutive dispatches on one encoder, with no
 +        // intervening commands, event, indirect resources or copy.
-+        const bool adjacent=_serial && !planes.batches && prior>=3 && prior==_recording.segments().size() &&
++        const bool adjacent=!array && _serial && !planes.batches && prior>=3 && prior==_recording.segments().size() &&
 +            _indirect.entries().empty() &&
 +            canOverlap(_recording.segments()[prior-2].product,product);
 +        auto &s=_recording.nextSegment();
 +        s.adjacent=adjacent;
-+        s.weightOwner=_arguments->buffer(1).memory;
++        if (!array && _serial && !planes.batches && _indirect.entries().empty()) {
++            s.graph.linked=prior>=3 && prior+1==_recording.segments().size();
++            s.graph.add(w,false);
++            s.graph.add(x,false);
++            s.graph.add(y,true);
++        }
++        if (array && privateX.address) _recording.upkeep.retain(_arguments->buffer(28).memory);
++        s.weightOwner=_arguments->buffer(array ? 29 : 1).memory;
 +        s.balance=&_bound->_balance;
 +        s.product=product;
 +        s.product.qualification=&_bound->_qualification;
@@ -313,11 +373,21 @@
 +        const StageArguments::Rest kernel={.grid=&_grid,.threadgroup=places};
 +        const uint64_t args=_arguments->write(_recording.upkeep,_bound->_kernel,kernel);
 +        auto encode=[&](VkCommandBuffer cb,adreno::Dispatch job) {
++            if (s.graph.linked && !s.packets) {
++                Barrier all;
++                all.add(everyUnit,everyUnit);
++                record(cb,all);
++            }
 +            vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,_bound->_pipeline);
 +            vkCmdPushConstants(cb,gpu->layout,VK_SHADER_STAGE_ALL,shader::recordAddressOffset(shader::Stage::Compute),sizeof args,&args);
 +            adreno::writeTimestamp(cb,s.stamps.address,false);
 +            adreno::dispatch(cb,job);
 +            adreno::writeTimestamp(cb,s.stamps.address+8,true);
++            if (s.graph.linked && !s.packets) {
++                Barrier all;
++                all.add(everyUnit,everyUnit);
++                record(cb,all);
++            }
 +        };
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +        if (planes.batches) {
@@ -325,28 +395,76 @@
 +            s.planeCosts=&_bound->_planeCosts[planes.kind()];
 +            recordPlanes(_recording,s,*_arguments);
 +        } else if (s.prefix) {
-+            prepareConversion(_recording,s,*_arguments);
++            if (array) {
++                StageArguments canonical=*_arguments;
++                const unsigned src[]={29,28,2};
++                for (unsigned i=0;i<3;i++) {
++                    const auto &b=_arguments->buffer(src[i]);
++                    const uint64_t skip=i ? uint64_t(product.rowBase)*2*(i==1 ? product.depth : product.columns) : 0;
++                    canonical.setAddress(b.address()+skip,b.bytes()-skip,i+1);
++                }
++                prepareConversion(_recording,s,canonical,false,arrayPackets);
++            } else prepareConversion(_recording,s,*_arguments);
 +            product=s.product;
 +        }
 +#endif
 +        encode(_recording.commands(),dispatch);
 +        if (s.prefix) {
 +            if (planes.batches) dispatch.threadgroups[2]=planes.prefix();
-+            else dispatch.threadgroups[grid.axis]=grid.prefix(product.gpuColumns);
++            else dispatch.threadgroups[grid.axis]=grid.prefix(product.prefixGroupsInput());
 +            encode(s.prefix,dispatch);
 +        }
 +        _recording.nextSegment();
 +        _recording.commands(); // subsequent signals and the recording's end timestamp
-+        if (!planes.batches && _indirect.entries().empty()) _lastMatrixEnd=_recording.segments().size();
++        if (!array && _serial && !planes.batches && _indirect.entries().empty()) _lastMatrixEnd=_recording.segments().size();
 +        _bound=nil;
 +        _arguments.rewrite();
 +        return;
++    }
++    // Keep the application's own kernel for generic direct operations.
++    // Its complete read and write ranges still participate in scheduling.
++    if (!array && prior>=3 && prior==_recording.segments().size() && _serial && eligible &&
++        !used.buffersApart && !used.textures[0] && !used.textures[1] && !used.samplers &&
++        used.writtenBuffers && !(used.buffers>>31) && mode()==Mode::Parallel) {
++        GraphNode node;
++        bool valid=true;
++        for (unsigned k=0;k<31;k++) {
++            if (!(used.buffers & (1u<<k))) continue;
++            bool write=used.writtenBuffers & (1u<<k);
++            const auto &arg=_arguments->buffer(k);
++            if (!arg.memory && !write && arg.address() && arg.bytes()<=4096) continue;
++            if (!node.add(sharedSpan(arg),write)) {valid=false; break;}
++        }
++        if (valid && !node.regions.empty()) {
++            node.linked=true;
++            auto &s=_recording.nextSegment();
++            _recording.upkeep.retain(_bound);
++            s.graph=std::move(node);
++            auto cb=_recording.commands();
++            Barrier all;
++            all.add(everyUnit,everyUnit);
++            record(cb,all);
++            const StageArguments::Rest kernel={.grid=&_grid,.threadgroup=places};
++            const uint64_t table=_arguments->write(_recording.upkeep,_bound->_kernel,kernel);
++            vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,_bound->_pipeline);
++            vkCmdPushConstants(cb,_recording.device->_gpu->layout,VK_SHADER_STAGE_ALL,
++                shader::recordAddressOffset(shader::Stage::Compute),sizeof table,&table);
++            adreno::dispatch(cb,dispatch);
++            all.add(everyUnit,everyUnit);
++            record(cb,all);
++            _recording.nextSegment();
++            _recording.commands();
++            _lastMatrixEnd=_recording.segments().size();
++            _bound=nil;
++            _arguments.rewrite();
++            return;
++        }
 +    }
 +#endif
      adreno::dispatch(commands, dispatch);
  }
 
-@@ -153,6 +273,7 @@
+@@ -153,6 +378,7 @@
 
  // The command processor cannot divide a grid into threadgroups, so the GPU first writes a command from the arguments.
  void Dispatches::dispatchThreadsIndirect(uint64_t arguments) {
@@ -354,7 +472,7 @@
      if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
      AdrenoComputePipeline *fitting = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
      if (!(fitting = [fitting pipelineForCommandsIn:_recording])) return;
-@@ -209,6 +330,7 @@
+@@ -209,6 +435,7 @@
      return true;
  }
  bool Dispatches::execute(AdrenoIndirectCommands *commands, NSRange range) {
@@ -362,7 +480,7 @@
      if (![commands dispatches:range] || (commands->_inheritsPipeline && !_pipeline)) return false;
      const adreno::CommandRange some = {commands->_buffer->_address, commands->_layout.stride, uint32_t(range.location), uint32_t(range.length)};
      const shader::KernelPipeline *pipeline;
-@@ -216,6 +338,7 @@
+@@ -216,6 +443,7 @@
      return true;
  }
  bool Dispatches::execute(AdrenoIndirectCommands *commands, uint64_t range, AdrenoMemory *memory) {
@@ -370,7 +488,7 @@
      const NSRange all = NSMakeRange(0, commands.size);
      if (![commands dispatches:all] || (commands->_inheritsPipeline && !_pipeline)) return false;
      const shader::KernelPipeline *pipeline;
-@@ -227,11 +350,13 @@
+@@ -227,11 +455,13 @@
  // ---- order
 
  void Dispatches::use(AdrenoMemory *memory, bool written) {
@@ -396,21 +514,23 @@
 
  #include <algorithm>
  #include <mach/mach_time.h>
-@@ -181,6 +184,9 @@
+@@ -181,6 +184,10 @@
              }
              named = nullptr;
          };
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +        elden::compute::ReuseScope reuse{};
++        elden::compute::ComputeGraph graph(parts);
 +#endif
          for (size_t p = 0; p < parts.size(); p++) {
              const auto &[recording, segment] = parts[p];
              // What came before a wait does not wait, not even to be called done.
-@@ -192,6 +198,135 @@
+@@ -192,6 +199,124 @@
              if (segment->call && !failure) batch.waits.push_back(makeCall(segment->call, work));
              if (named != recording) nameSurfaces(*recording, batch.surfaces);
              named = recording;
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
++            if (graph.sent(p)) {reuse={}; continue;}
 +            if (segment->call || !segment->waits.empty() || !segment->signals.empty()) reuse={};
 +            if (segment->prefix && elden::compute::mode()!=elden::compute::Mode::Default && !segment->call && segment->waits.empty() && segment->signals.empty() &&
 +                batch.surfaces.empty() && !failure && p+1<parts.size()) {
@@ -449,31 +569,19 @@
 +                            submitPart();
 +                            return failure ? 0 : _state->submitted;
 +                        },[&]() -> int {
-+                            // Bound lookahead to two consecutive projections
-+                            // left on the GPU by the cost model. Check every
-+                            // earlier node and never cross a wait or signal.
-+                            for (;dispatched<2;dispatched++) {
-+                                size_t j=p+2*(dispatched+1);
-+                                if (j+1>=parts.size() || !clean(j-1) || !clean(j)) break;
-+                                const auto *other=parts[j].segment;
-+                                if (!other->adjacent || other->packets || other->batchReady ||
-+                                    !canOverlap(segment->product,other->product)) break;
-+                                batch.commands.push_back(parts[j-1].segment->commands);
-+                                batch.commands.push_back(other->commands);
++                            if (!graph.hasWork(p)) return 0;
++                            for (size_t j:graph.entries[p].gpu) {
++                                graph.entries[j].sent=true;
++                                batch.commands.push_back(parts[j].segment->commands);
++                                ++dispatched;
 +                            }
-+                            if (!dispatched) return 0;
 +                            submitPart();
-+                            if constexpr (traceQueue) fprintf(stderr,"GRAPH independent gpu=%u\n",dispatched);
++                            if constexpr (traceQueue) fprintf(stderr,"GRAPH root=%zu gpu=%u last=%zu\n",
++                                p,dispatched,graph.entries[p].gpu.back());
 +                            return failure ? -1 : int(dispatched);
 +                        });
-+                    if (dispatched) {
-+                        // Never replay the already submitted companion when
-+                        // the first node needs a full GPU retry.
-+                        if (!accepted && !failure) batch.commands.push_back(segment->commands);
-+                        p+=2*dispatched;
-+                        reuse={};
-+                        continue;
-+                    }
++                    // A failed split replays only its own original GPU node.
++                    if (dispatched) reuse={};
 +                    if (accepted) continue;
 +                } else
 +#endif
@@ -565,7 +673,7 @@
  #import "ArgumentBuffer.h"
  #import "Buffer.h"
  #import "CounterSamples.h"
-@@ -98,7 +101,16 @@
+@@ -98,7 +101,19 @@
 
  - (instancetype)initWithAccelerator:(io_service_t)accelerator {
      if (!(self = [super init]) || !(_gpu = adreno::open(accelerator)) || !(_queue = adreno::makeQueue(_gpu))) return nil;
@@ -576,7 +684,10 @@
 +    // Keep capabilities stable across the device lifetime. Only devices
 +    // opened during an opt-in session can select the experimental kernels.
 +    // Routing itself still checks the live switch at each candidate grid.
-+    _experimentalCompute=elden::compute::mode()==elden::compute::Mode::Parallel &&
++    _experimentalCompute=
++#ifndef ELDEN_ISOLATED_COMPARE
++                         elden::compute::mode()==elden::compute::Mode::Parallel &&
++#endif
 +                         self.limits->maxTotalComputeThreadsPerThreadgroup>=1024;
 +#endif
      _surfaces = [NSMapTable strongToWeakObjectsMapTable];

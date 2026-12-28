@@ -48,7 +48,7 @@ def stage(root, out, isolated=True, reference=False, trial=False):
         subprocess.run(["git", "apply", "--no-index", "--whitespace=error", HERE / name],
                        cwd=metal, check=True, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(out)})
     if trial:
-        for path in ["runtime/SharedArena.h", "runtime/NativeGrid.h", "runtime/Wave.h", "runtime/Hybrid.inc", "runtime/Transport.h", "runtime/BatchGPU.inc", "runtime/BatchQueue.inc", "runtime/Planes.h", "runtime/Queue.inc", "runtime/Vector.inc", "runtime/VectorGPU.inc", "runtime/VectorQueue.inc", "runtime/PanelGPU.inc",
+        for path in ["runtime/SharedArena.h", "runtime/NativeGrid.h", "runtime/Graph.h", "runtime/Layers.inc", "runtime/Wave.h", "runtime/Hybrid.inc", "runtime/Transport.h", "runtime/BatchGPU.inc", "runtime/BatchQueue.inc", "runtime/Planes.h", "runtime/Queue.inc", "runtime/Vector.inc", "runtime/VectorGPU.inc", "runtime/VectorQueue.inc", "runtime/PanelGPU.inc",
                      "runtime/Dma.h", "runtime/Unified.h", "native/ProbeABI.h"]:
             dest = driver / "elden" / path
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -92,6 +92,8 @@ def build(root, out, vulkan, backend, isolated=True, reference=False, simdgroup_
     if release_npu:
         tool.FLAGS.append("-DELDEN_NPU_RELEASE=1")
     if isolated:
+        if release_npu:
+            tool.FLAGS.append("-DELDEN_ISOLATED_COMPARE=1")
         if simdgroup_trial:
             tool.FLAGS.append("-DELDEN_SIMDGROUP_TRIAL=1")
         if not reference:
@@ -113,5 +115,6 @@ if __name__ == "__main__":
     mode.add_argument("--candidate", action="store_true", help="build normal classes for offline packaging")
     mode.add_argument("--simdgroup-trial", action="store_true", help="isolated compute diagnostics only, unsafe for MPS")
     mode.add_argument("--release-npu", action="store_true", help="system driver with runtime opt-in and native GPU families")
+    mode.add_argument("--compare-npu", action="store_true", help="isolated A/B build with fixed compute capabilities")
     args = parser.parse_args()
-    build(args.root.resolve(), args.out.resolve(), args.vulkan.resolve(), args.backend.resolve(), not (args.candidate or args.release_npu), args.reference, args.simdgroup_trial, args.release_npu)
+    build(args.root.resolve(), args.out.resolve(), args.vulkan.resolve(), args.backend.resolve(), not (args.candidate or args.release_npu), args.reference, args.simdgroup_trial, args.release_npu or args.compare_npu)

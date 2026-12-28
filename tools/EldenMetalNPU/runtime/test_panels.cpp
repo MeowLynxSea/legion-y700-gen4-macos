@@ -268,6 +268,9 @@ static void checkPlanes() {
     Product p{};p.rows=height;p.columns=3*tile;p.depth=tile;
     scheduler.sample(p,3*tile,15000,1000);
     auto count=scheduler.partition(p);
+    assert(scheduler.whole(p,count));
+    scheduler.fenceUs=18000;
+    assert(!scheduler.whole(p,count));
     scheduler.trim(p,count);
     assert(count==3 && p.first>0 && p.gpuColumns==p.first+group && p.first<tile);
     puts("PASS plane layout, eligibility, short waves, prefix trimming");
@@ -310,9 +313,141 @@ static void checkWeightMemo() {
     memo={};
     assert(!memo.matches(key,38,shadow));
 }
+static void checkArrayProduct() {
+    constexpr unsigned m=1536,n=85,k=960,bytes=2*m*n;
+    uint32_t d[]={m,n,k,1,2*k,2*k,2*m,2*m,0,0,bytes,bytes,
+        0x3f800000,0,1,0,0,bytes,bytes,1,1,0,0,1,k};
+    std::vector<Half> a(n*k),b(m*k),c(m*n);
+    Span w{b.data(),2*b.size()},x{a.data(),2*a.size()},y{c.data(),2*c.size()};
+    NativeGrid grid{};
+    Product product{};
+    auto valid=[&](unsigned gx=24,unsigned gy=3) {
+        return arrayProduct(d,w,x,y,gx,gy,grid,product);
+    };
+    assert(valid() && product.halfOutput && product.columns==m && product.rows==n);
+    assert(grid.axis==0 && grid.prefix(group)==1 && valid(24,2));
+    assert(!valid(23,3) && !valid(24,1));
+    for (auto &field:d) {
+        field^=1;
+        assert(!valid());
+        field^=1;
+    }
+    y.base=a.data();
+    assert(!valid());
+    y.base=c.data();
+    --w.bytes;
+    assert(!valid());
+    ++w.bytes;
+    w.base=nullptr;
+    assert(!valid());
+    puts("PASS NDArray geometry, exact spans, flags and aliasing");
+}
+
+static void checkArrayRows() {
+    // Every cut has a full-group prefix, a witness and an HMX-only
+    // suffix. Include partial last groups and an exact packet boundary.
+    constexpr unsigned m=1280,k=1280;
+    std::vector<Half> a(4*height*k),b(m*k),c(4*height*m);
+    Span w{b.data(),2*b.size()};
+    for (unsigned n:{513u,646u,896u,1025u,1120u,1720u,2048u,2049u}) {
+        unsigned bytes=2*m*n;
+        uint32_t d[]={m,n,k,1,2*k,2*k,2*m,2*m,0,0,bytes,bytes,
+            0x3f800000,0,1,0,0,bytes,bytes,1,1,0,0,1,k};
+        for (unsigned stripe:{32u,64u}) {
+            NativeGrid grid{};
+            Product product{};
+            Span x{a.data(),2ull*n*k},y{c.data(),bytes};
+            unsigned gy=(n+stripe-1)/stripe;
+            bool valid=arrayProduct(d,w,x,y,20,gy,grid,product);
+            assert(valid==(n<=4*height && n%stripe==0));
+            if (!valid) continue;
+            unsigned offset=product.rowBase;
+            assert(grid.axis==1 && grid.width==stripe);
+            assert(offset && offset%stripe==0 && offset+product.rows==n);
+            assert(product.rows<=height && product.rows>group);
+            assert(product.y==reinterpret_cast<uint8_t *>(c.data()+offset*m));
+            assert(product.x==reinterpret_cast<uint8_t *>(a.data()+offset*k));
+            assert(grid.prefix(product.prefixGroupsInput())*stripe==offset+group);
+            assert(grid.prefix(product.prefixGroupsInput())<gy);
+            PrivateInput privateX{0x10000000,x.bytes,0x20000000,0x30000000};
+            assert(arrayProduct(d,w,{},y,20,gy,grid,product,privateX) && !product.x);
+            for (auto address:{privateX.weight,privateX.output-2,privateX.address+1,UINT64_MAX-1}) {
+                auto wrong=privateX; wrong.address=address;
+                assert(!arrayProduct(d,w,{},y,20,gy,grid,product,wrong));
+            }
+            --privateX.bytes;
+            assert(!arrayProduct(d,w,{},y,20,gy,grid,product,privateX));
+            assert(!arrayProduct(d,w,{},y,20,gy,grid,product));
+            Balance budget;
+            assert(budget.partition(product)==4 && product.first==0);
+            budget.sample(product,m,20000,100);
+            assert(budget.partition(product)==4);
+            Balance slow;
+            slow.sample(product,m,10,100000);
+            for (unsigned i=1;i<32;i++) assert(!slow.partition(product));
+            assert(slow.partition(product)==4); // one periodic retry
+            assert(!slow.partition(product));
+            assert(!arrayProduct(d,w,x,y,20,gy+1,grid,product));
+            y.base=a.data();
+            assert(!arrayProduct(d,w,x,y,20,gy,grid,product));
+        }
+    }
+    puts("PASS dense row suffix, strides, witness and measured-cost gate");
+}
+
+static void checkGraph() {
+    using namespace elden::compute;
+    struct Node {
+        bool commands=true,call=false,batchReady=false;
+        unsigned packets=0;
+        std::vector<int> waits,signals;
+        Comparison comparison{};
+        GraphNode graph;
+    } nodes[29];
+    struct Part {Node *segment;int recording;};
+    std::vector<Part> parts;
+    uint8_t bytes[512]{};
+    for (size_t i=0;i<29;i++) {
+        parts.push_back({nodes+i,0});
+        if (!(i%2)) continue;
+        auto &g=nodes[i].graph;
+        g.linked=i>1;
+        assert(g.add({bytes+8*i,8},true));
+        assert(g.add({bytes+400,8},false)); // common input
+    }
+    nodes[1].packets=1;
+    assert(nodes[3].graph.add({bytes+13,8},false)); // RAW, partial alias
+    assert(nodes[5].graph.add({bytes+28,8},true)); // WAW
+    assert(nodes[7].graph.add({bytes+402,4},true)); // WAR, also blocks readers
+    nodes[9].packets=1;
+    ComputeGraph graph(parts);
+    assert(!graph.hasWork(1) && graph.hasWork(9));
+    assert(graph.entries[9].gpu.size()==9 && graph.entries[9].gpu.back()==27);
+    graph.entries[27].sent=true;
+    assert(graph.sent(27) && !graph.sent(25));
+    nodes[7].graph.regions.pop_back();
+    assert(ComputeGraph(parts).entries[1].gpu.size()==10); // across a dependent chain
+    nodes[4].signals.push_back(0);
+    assert(!ComputeGraph(parts).hasWork(1));
+    nodes[4].signals.clear();
+    parts[5].recording=1;
+    assert(!ComputeGraph(parts).hasWork(1));
+    parts[5].recording=0;
+    nodes[5].graph.linked=false;
+    assert(!ComputeGraph(parts).hasWork(1));
+    nodes[1].packets=nodes[9].packets=0;
+    assert(ComputeGraph(parts).entries.empty());
+    GraphNode bad;
+    assert(!bad.add({nullptr,20},true) && !bad.add({bytes,0},false));
+    puts("PASS graph edges, nonadjacent moves, barriers and recordings");
+}
+
 int main() {
     checkWeightMemo();
     checkQueuePolicy();
+    checkGraph();
+    checkArrayProduct();
+    checkArrayRows();
     checkPlanes();
     checkVector();
     timing();

@@ -54,13 +54,22 @@ kernel void store_panel(constant Limits &s [[buffer(0)]],device const half *pane
             value+=float(h);
         }
         uint ix=r*s.m+s.first+c;
-        if (s.first+c<s.gpu) {
-            float ref=y[ix];
+        if (s.kind==3 ? r<s.gpu : s.first+c<s.gpu) {
+            float ref=s.kind>=2 ? float(((device half *)y)[ix]) : y[ix];
             float delta=abs(value-ref);
             bad|=uint((as_type<uint>(ref)&0x7f800000)==0x7f800000);
             error+=delta*delta;
             norm+=ref*ref;
             peak=max(peak,delta);
+            // The prefix is an independent witness only for whole jobs.
+            // On failure executeRing replays the entire original dispatch.
+            if (s.first || s.kind==3) continue;
+        }
+        if (s.kind>=2) {
+            // A sum of finite partials can overflow the final FP16 cast.
+            half rounded=half(value);
+            bad|=uint((as_type<ushort>(rounded)&0x7c00)==0x7c00);
+            ((device half *)y)[ix]=rounded;
         } else y[ix]=value;
     }
     // A second check outside the common prefix, including later panels
@@ -197,7 +206,8 @@ static Conversion &conversion(AdrenoDevice *device) {
     static Conversion session(device);
     return session;
 }
-static void prepareConversion(Recording &rec,Segment &s,const StageArguments &original,bool vectorTest=false) {
+static void prepareConversion(Recording &rec,Segment &s,const StageArguments &original,
+                              bool vectorTest=false,unsigned arrayPackets=0) {
     if (!elden::dmaRequested() || (!elden::ringRequested() && s.product.depth>tile)) return;
     auto &transfer=conversion(rec.device);
     if (rec.device!=transfer.device || !transfer.pack || !transfer.store || transfer.store.threadExecutionWidth<32) return;
@@ -205,9 +215,13 @@ static void prepareConversion(Recording &rec,Segment &s,const StageArguments &or
     const bool queue=elden::queueSession().queued;
     unsigned count=1;
     if (queue) {
-        count=vectorTest ? (p.columns+tile-1)/tile : s.balance->partition(p);
+        count=vectorTest ? (p.columns+tile-1)/tile :
+              p.halfOutput ? arrayPackets : s.balance->partition(p);
         if (!count) return;
-        if (!vectorTest) s.balance->trim(p,count);
+        if (p.halfOutput) {
+            // Complete columns of the selected rows, with an independent witness.
+            if (p.first || count!=Balance::chunks(p)*((p.columns+tile-1)/tile)) return;
+        } else if (!vectorTest && !s.balance->whole(p,count)) s.balance->trim(p,count);
         s.packets=count;
     }
     s.conversion=rec.upkeep.allocate(32*count+count*p.rows*16);
@@ -224,7 +238,7 @@ static void prepareConversion(Recording &rec,Segment &s,const StageArguments &or
         auto encode=[&](bool write,bool skipX=false,bool skipW=false) {
             const unsigned xt=skipX ? 0 : mt*kt;
             const uint32_t limits[]={p.rows,p.columns,p.depth,first,p.gpuColumns,p.scalar,
-                                     unsigned(p.format),offset,parts,kt,nt,xt};
+                                     p.rowBase ? 3u : p.halfOutput ? 2u : unsigned(p.format),offset,parts,kt,nt,xt};
             auto config=rec.upkeep.copy(limits,sizeof limits);
             auto pipe=write ? transfer.store : transfer.pack;
             auto cb=adreno::begin(gpu,VK_COMMAND_BUFFER_LEVEL_PRIMARY,nullptr);
