@@ -202,3 +202,131 @@ class PointwiseLowering(unittest.TestCase):
         self.assertEqual(sum(op[0] == "matmul" for op in ops), 2)
         self.types.update(x=("fp16", (1, 320, 10, 30)), y=("fp16", (1, 384, 10, 30)))
         self.assertEqual(self.lower(self.node()), [self.node()])
+
+
+class PaletteMaterialization(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy is optional outside the Core ML preparation tools")
+        self.np = np
+
+    def test_scalar_palette_bytes_match_independent_bit_stream(self):
+        from tools.EldenMetalNPU.runtime.palette import expand
+
+        np = self.np
+        for width in (1, 2, 4, 6, 8):
+            with self.subTest(width=width):
+                # Include sign bits, subnormals and NaN payloads. A round
+                # trip through Python float would lose some payloads.
+                table = np.arange(1 << width, dtype=np.uint16) * 193 + 0x7C01
+                table[0] = 0x8000
+                keys = [i * 13 % len(table) for i in range(259)]
+                bits = sum(key << (width * i) for i, key in enumerate(keys))
+                size = (len(keys) * width + 7) // 8
+                packed = np.frombuffer(bits.to_bytes(size, "little"), dtype=np.uint8)
+                self.assertEqual(
+                    expand(packed, table, len(keys)).tobytes(), table[keys].tobytes()
+                )
+
+    def test_block_boundary_with_partial_last_byte(self):
+        from tools.EldenMetalNPU.runtime.palette import expand
+
+        np = self.np
+        table = np.arange(64, dtype=np.uint16)
+        # [1, 2, 3, 4] packed independently in three little-endian bytes.
+        data = np.tile(np.array([0x81, 0x30, 0x10], np.uint8), (1 << 18) + 1)
+        result = expand(data, table, (1 << 20) + 3)
+        self.assertEqual(result[-7:].tolist(), [1, 2, 3, 4, 1, 2, 3])
+
+    def test_reject_malformed_palette(self):
+        from tools.EldenMetalNPU.runtime.palette import expand
+
+        np = self.np
+        for n, count, length in [(8, 2, 1), (64, 6, 4), (4, 0, 0), (256, 1, 2)]:
+            with (
+                self.subTest(n=n, count=count, length=length),
+                self.assertRaises(ValueError),
+            ):
+                expand(np.zeros(length, np.uint8), np.zeros(n, np.uint16), count)
+
+
+class WeightViews(unittest.TestCase):
+    def test_blob_header_and_extent(self):
+        import struct
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace as Record
+
+        from tools.EldenMetalNPU.runtime.mil_stages import weight_index
+
+        ty = Record(multiArrayType=Record(shape=(2, 3)))
+        stage = Record(description=Record(input=[Record(name="a", type=ty)]))
+        with TemporaryDirectory() as folder:
+            blob = Path(folder) / "weight.bin"
+            header = struct.pack("<IIQQ", 0xDEADBEEF, 1, 12, 128)
+            data = bytes(64) + header.ljust(64, b"\0") + bytes(12)
+            blob.write_bytes(data)
+            self.assertEqual(weight_index(blob, {"a": 64}, stage), {"a": 128})
+            for offsets in ({"a": 65}, {"a": 100}, {"b": 64}):
+                with self.assertRaises(ValueError):
+                    weight_index(blob, offsets, stage)
+            for modified in (
+                data[:-1],
+                data[:64] + bytes(24) + data[88:],
+                data[:80] + struct.pack("<Q", 132) + data[88:],
+            ):
+                blob.write_bytes(modified)
+                with self.assertRaises(ValueError):
+                    weight_index(blob, {"a": 64}, stage)
+
+    def test_only_exclusive_conv_operands_are_lifted(self):
+        try:
+            from coremltools.proto import Model_pb2
+        except ImportError:
+            self.skipTest("Core ML conversion dependency")
+        from tools.EldenMetalNPU.runtime.mil_stages import externalize, varout
+
+        stage = Model_pb2.Model(specificationVersion=8)
+        fn = stage.mlProgram.functions["main"]
+        block = fn.block_specializations["CoreML7"]
+        for i, name in enumerate(("kernel", "projection", "shared", "unused")):
+            op = block.operations.add(type="const")
+            varout(op.outputs.add(), name, ("fp16", (160, 160, 1, 1)))
+            op.attributes["val"].blobFileValue.offset = 64 * (i + 1)
+        for name, kind, binding in (
+            ("kernel", "conv", "weight"),
+            ("projection", "matmul", "y"),
+            ("shared", "conv", "weight"),
+            ("shared", "identity", "x"),
+        ):
+            op = block.operations.add(type=kind)
+            op.inputs[binding].arguments.add().name = name
+        both = Model_pb2.Model()
+        both.CopyFrom(stage)
+        self.assertEqual(externalize(both, "all"), {"kernel": 64, "projection": 128})
+        self.assertEqual(externalize(stage), {"kernel": 64})
+        self.assertEqual([v.name for v in fn.inputs], ["kernel"])
+        self.assertEqual(
+            [o.outputs[0].name for o in block.operations if o.type == "const"],
+            ["projection", "shared"],
+        )
+
+    def test_shared_projection_requires_distinct_siblings(self):
+        try:
+            from coremltools.proto import Model_pb2
+        except ImportError:
+            self.skipTest("Core ML conversion dependency")
+        from tools.EldenMetalNPU.runtime.mil_stages import externalize, varout
+
+        stage = Model_pb2.Model(specificationVersion=8)
+        block = stage.mlProgram.functions["main"].block_specializations["CoreML7"]
+        for i, name in enumerate(("a", "b", "c", "d")):
+            op = block.operations.add(type="const")
+            varout(op.outputs.add(), name, ("fp16", (160, 160)))
+            op.attributes["val"].blobFileValue.offset = 64 * (i + 1)
+        for x, y in (("p", "a"), ("p", "b"), ("q", "c"), ("q", "c"), ("r", "d")):
+            op = block.operations.add(type="matmul")
+            op.inputs["x"].arguments.add().name = x
+            op.inputs["y"].arguments.add().name = y
+        self.assertEqual(externalize(stage, "shared"), {"a": 64, "b": 128})

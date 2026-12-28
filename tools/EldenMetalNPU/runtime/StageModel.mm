@@ -49,6 +49,45 @@ MLModel *loadModel(NSURL *url,NSError **error) {
     config.computeUnits=MLComputeUnitsCPUAndGPU;
     return [MLModel modelWithContentsOfURL:url configuration:config error:error];
 }
+// The package is immutable for the lifetime of the model. The view owns
+// its mapping, so an asynchronous consumer cannot outlive the file bytes.
+// Only read operands can become internal parameters in the offline pass.
+static id<MLFeatureProvider> extended(NSURL *url,MLModel *model,id<MLFeatureProvider> input,NSError **error) {
+    NSURL *index=[url URLByAppendingPathComponent:@"external.json"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:index.path]) return input;
+    NSData *data=[NSData dataWithContentsOfURL:index options:0 error:error];
+    if (!data) return nil;
+    NSDictionary *fields=[NSJSONSerialization JSONObjectWithData:data options:0 error:error];
+    if (![fields isKindOfClass:NSDictionary.class]) return nil;
+    NSURL *weights=[url URLByAppendingPathComponent:@"weights/weight.bin"];
+    NSData *mapping=[NSData dataWithContentsOfURL:weights options:NSDataReadingMappedAlways error:error];
+    if (!mapping) return nil;
+    NSMutableDictionary *values=[NSMutableDictionary dictionary];
+    for (NSString *key in input.featureNames) {
+        id v=[input featureValueForName:key];
+        if (v) values[key]=v;
+    }
+    for (NSString *key in fields) {
+        MLMultiArrayConstraint *arg=model.modelDescription.inputDescriptionsByName[key].multiArrayConstraint;
+        if (values[key] || !arg || arg.dataType!=MLMultiArrayDataTypeFloat16 ||
+            ![fields[key] isKindOfClass:NSNumber.class]) return nil;
+        NSUInteger offset=[fields[key] unsignedIntegerValue];
+        if (offset%2 || offset>=mapping.length) return nil;
+        NSMutableArray *strides=[NSMutableArray array];
+        NSUInteger items=1;
+        for (NSNumber *size in arg.shape.reverseObjectEnumerator) {
+            if (size.longLongValue<=0 || size.unsignedIntegerValue>(mapping.length-offset)/2/items) return nil;
+            [strides insertObject:@(items) atIndex:0];
+            items*=size.unsignedIntegerValue;
+        }
+        void *base=(void *)((const uint8_t *)mapping.bytes+offset);
+        MLMultiArray *a=[[MLMultiArray alloc] initWithDataPointer:base shape:arg.shape
+            dataType:arg.dataType strides:strides deallocator:^(void *){(void)mapping;} error:error];
+        if (!a) return nil;
+        values[key]=[MLFeatureValue featureValueWithMultiArray:a];
+    }
+    return [[MLDictionaryFeatureProvider alloc] initWithDictionary:values error:error];
+}
 } // namespace
 
 @interface EldenStageEntry : NSObject
@@ -87,7 +126,7 @@ MLModel *loadModel(NSURL *url,NSError **error) {
     _idle=[NSMutableDictionary dictionary];
     NSProcessInfo *info=NSProcessInfo.processInfo;
     if (![info.environment[@"ELDEN_STAGE_COLD"] boolValue])
-        _budget=MIN(1024*MiB, info.physicalMemory/12);
+        _budget=MIN(1536*MiB, info.physicalMemory/7);
     _pressure=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,0,
         DISPATCH_MEMORYPRESSURE_NORMAL|DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL,_loader);
     if (_pressure) {
@@ -124,7 +163,7 @@ MLModel *loadModel(NSURL *url,NSError **error) {
     // phys_footprint. Refuse speculative work if accounting is unavailable.
     const NSUInteger rss=footprint(true),phys=footprint();
     if (!rss || !phys) return "accounting";
-    if (rss+extra>=limit/2) return "rss";
+    if (rss+extra>=limit*3/4) return "rss";
     if (phys+extra>=limit) return "footprint";
     if (gpuWired()+extra>=limit) return "wired";
     return nullptr;
@@ -152,7 +191,7 @@ MLModel *loadModel(NSURL *url,NSError **error) {
     return e;
 }
 - (void)prefetch:(NSURL *)url bytes:(NSUInteger)bytes {
-    if (!url || !bytes || bytes>_budget/2) return;
+    if (!url || !bytes || bytes>MIN(512*MiB,_budget/2)) return;
     dispatch_async(_loader,^{
         if (self->_idle[url] || self->_ahead || self->_pending || [self denial:bytes]) return;
         self->_ahead=url;
@@ -161,24 +200,30 @@ MLModel *loadModel(NSURL *url,NSError **error) {
         dispatch_group_async(self->_pending,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
             @autoreleasepool {
                 Time start=Clock::now();
-                NSUInteger rss=footprint(true);
                 MLModel *model=nil;
                 @autoreleasepool {
                     model=loadModel(url,nil);
                 }
-                NSUInteger loaded=footprint(true);
-                NSUInteger charged=MAX(bytes,loaded>rss ? loaded-rss : 0);
                 long long elapsed=us(start,Clock::now());
                 dispatch_sync(self->_loader,^{
                     self->_pending=nil;
-                    if (self->_generation!=ticket || !model || charged>self->_budget/2 || [self denial:0]) {
+                    const char *reason=self->_generation!=ticket ? "trim" :
+                        !model ? "load" : [self denial:0];
+                    if (reason) {
                         self->_ahead=nil;
+                        fprintf(stderr,"PREFETCH %.12s rejected=%s load_us=%lld\n",
+                            url.lastPathComponent.UTF8String,reason,elapsed);
                         return;
                     }
                     EldenStageEntry *e=[EldenStageEntry new];
                     e.model=model;
                     e.prefetched=YES;
-                    e.cost=charged;
+                    // Concurrent prediction can fault in a whole graph while
+                    // this single successor loads. Its process-wide RSS delta
+                    // cannot be attributed to the successor. Reserve its known
+                    // weights here; check global pressure at load and checkout
+                    // and charge observed cost after its own first prediction.
+                    e.cost=bytes;
                     e.savedUS=elapsed;
                     self->_idle[url]=e;
                 });
@@ -277,7 +322,8 @@ MLModel *loadModel(NSURL *url,NSError **error) {
             load=entry.savedUS;
             ready=Clock::now();
             if (entry.model) [pool prefetch:_next bytes:_nextBytes];
-            id<MLFeatureProvider> result=[entry.model predictionFromFeatures:input options:options error:&failure];
+            id<MLFeatureProvider> inData=entry.model ? extended(_url,entry.model,input,&failure) : nil;
+            id<MLFeatureProvider> result=inData ? [entry.model predictionFromFeatures:inData options:options error:&failure] : nil;
             done=Clock::now();
             if (result) {
                 for (NSString *key in _interface.outputDescriptionsByName) {

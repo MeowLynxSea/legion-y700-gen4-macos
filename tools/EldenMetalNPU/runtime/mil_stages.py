@@ -19,6 +19,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+from collections import defaultdict
 from pathlib import Path
 
 var = re.compile(r"tensor<(\w+), \[([0-9, ]*)\]> (\w+)")
@@ -300,9 +301,177 @@ def compile_model(spec, folder, stem):
     return path.with_suffix(".mlmodelc")
 
 
-def prepare(source, dest, limit, *, pointwise=False):
+def file_digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").digest()
+
+
+def register(outer, stage, digest, stages, interface=None):
+    key = hashlib.sha256(
+        digest + stage.SerializeToString(deterministic=True)
+    ).hexdigest()
+    chain = outer.pipeline.models
+    cost = int(stage.description.metadata.userDefined["weightBytes"])
+    if chain:
+        previous = chain[-1].customModel.parameters
+        previous["next"].stringValue = key
+        previous["nextBytes"].longValue = cost
+    f = chain.add(specificationVersion=8)
+    f.description.CopyFrom(stage.description if interface is None else interface)
+    f.customModel.className = "EldenProgramStage"
+    f.customModel.parameters["stage"].stringValue = key
+    f.customModel.parameters["weightBytes"].longValue = cost
+    return stages / (key + ".mlmodelc")
+
+
+def externalize(stage, mode="filters"):
+    """Lift large, read-only FP16 filters and optional matrix operands."""
+    from coremltools.proto import MIL_pb2 as mil
+
+    fn = stage.mlProgram.functions["main"]
+    block = fn.block_specializations["CoreML7"]
+    # A compiler can concatenate sibling projections with constant RHS
+    # tensors on the first prediction. Map only those siblings in shared
+    # mode, keeping single projections available for static packing.
+    siblings = defaultdict(set)
+    consumers = {}
+    for op in block.operations:
+        if mode == "shared" and op.type == "matmul" and {"x", "y"} <= set(op.inputs):
+            x, y = op.inputs["x"].arguments, op.inputs["y"].arguments
+            if len(x) == len(y) == 1 and x[0].name and y[0].name:
+                siblings[x[0].name].add(y[0].name)
+        for key, value in op.inputs.items():
+            for binding in value.arguments:
+                consumers.setdefault(binding.name, set()).add((op.type, key))
+
+    shared = {v for group in siblings.values() if len(group) > 1 for v in group}
+    internal = []
+    offsets = {}
+    # Materialize constants next to their first consumer. Lowering a
+    # convolution can leave attributes such as padding and stride unused.
+    pending = {}
+    ordered = []
+    for op in block.operations:
+        if op.type == "const" and op.outputs[0].name not in block.outputs:
+            pending[op.outputs[0].name] = op
+            continue
+        for key in sorted(op.inputs):
+            for binding in op.inputs[key].arguments:
+                if binding.name in pending:
+                    ordered.append(pending.pop(binding.name))
+        ordered.append(op)
+
+    for op in ordered:
+        if op.type == "const" and op.attributes["val"].HasField("blobFileValue"):
+            tensor = op.outputs[0]
+            t = tensor.type.tensorType
+            dims = tuple(d.constant.size for d in t.dimensions)
+            users = consumers.get(tensor.name)
+            allowed = {("conv", "weight")}
+            if mode == "all" or tensor.name in shared:
+                allowed.add(("matmul", "y"))
+            if (
+                t.dataType == mil.FLOAT16
+                and math.prod(dims) > 16384
+                and users
+                and users <= allowed
+                and tensor.name not in block.outputs
+            ):
+                feature(stage.description.input, tensor.name, ("fp16", dims))
+                fn.inputs.add().CopyFrom(tensor)
+                offsets[tensor.name] = op.attributes["val"].blobFileValue.offset
+                continue
+        internal.append(op)
+    del block.operations[:]
+    block.operations.extend(internal)
+    return offsets
+
+
+def weight_index(blob, offsets, stage):
+    """Resolve and check the Core ML blob headers before exposing any views."""
+    views = {}
+    length = blob.stat().st_size
+    with blob.open("rb") as data:
+        for arg in stage.description.input:
+            if arg.name not in offsets:
+                continue
+            data.seek(offsets[arg.name])
+            header = data.read(64)
+            if len(header) != 64:
+                raise ValueError("Truncated weight header")
+            magic, kind, size_bytes, start = struct.unpack_from("<IIQQ", header)
+            if (
+                magic != 0xDEADBEEF
+                or kind != 1
+                or size_bytes != 2 * math.prod(arg.type.multiArrayType.shape)
+                or start != data.tell()
+                or start % 2
+                or start + size_bytes > length
+            ):
+                raise ValueError("Incompatible FP16 weight header")
+            views[arg.name] = start
+    if views.keys() != offsets.keys():
+        raise ValueError("Unbound stage weight")
+    return views
+
+
+def prepare_dense(graph, outer, weights, stages, mapped_weights):
+    from coremltools.libmilstoragepython import _BlobStorageReader
+
+    if __package__:
+        from .palette import materialize
+    else:
+        from palette import materialize
+
+    reader = _BlobStorageReader(str(weights))
+    for stage in graph.pipeline.models:
+        # Keep only one compiler input and one output stage in flight. This
+        # also bounds the amount of temporary disk needed for large models.
+        with tempfile.TemporaryDirectory(dir=stages.parent) as path:
+            work = Path(path)
+            (work / "weights").mkdir()
+            blob = work / "weights" / "weight.bin"
+            materialize(stage, reader, blob)
+            weight_hash = file_digest(blob)
+            digest = weight_hash
+            interface = None
+            index = {}
+            if mapped_weights:
+                # The added parameters are internal to this one stage. Keep
+                # the input and output contracts of the outer pipeline.
+                interface = type(stage.description)()
+                interface.CopyFrom(stage.description)
+                offsets = externalize(stage, mapped_weights)
+                index = weight_index(blob, offsets, stage)
+                if index:
+                    digest = hashlib.sha256(
+                        digest + json.dumps(index, sort_keys=True).encode()
+                    ).digest()
+            target = register(outer, stage, digest, stages, interface)
+            if target.exists():
+                continue
+            built = compile_model(stage, work, "single")
+            emitted = built / "weights" / "weight.bin"
+            if emitted.exists():
+                if emitted.is_symlink() or file_digest(emitted) != weight_hash:
+                    raise ValueError("Compiler changed dense weight content")
+            elif index:
+                emitted.parent.mkdir(exist_ok=True)
+                blob.rename(emitted)
+            elif blob.stat().st_size > 64:
+                raise ValueError("Missing dense weights")
+            if index:
+                (built / "external.json").write_text(json.dumps(index, sort_keys=True))
+            built.rename(target)
+
+
+def prepare(
+    source, dest, limit, *, pointwise=False, dense_weights=False, mapped_weights=None
+):
     from coremltools.proto import Model_pb2 as model
 
+    if mapped_weights not in (None, "filters", "shared", "all"):
+        raise ValueError("Unsupported mapping mode")
     if source.suffix != ".mlmodelc" or not source.is_dir():
         raise ValueError("Expected .mlmodelc")
     data = (source / "model.mil").read_text().splitlines()
@@ -312,37 +481,31 @@ def prepare(source, dest, limit, *, pointwise=False):
     weights = source / "weights" / "weight.bin"
     if not weights.is_file():
         raise ValueError("Missing weight file")
-    with weights.open("rb") as f:
-        digest = hashlib.file_digest(f, "sha256").digest()
     stages = dest / "stages"
     stages.mkdir(exist_ok=True)
+    outer = model.Model(specificationVersion=8)
+    outer.description.CopyFrom(graph.description)
+    if dense_weights or mapped_weights:
+        prepare_dense(graph, outer, weights, stages, mapped_weights)
+    else:
+        prepare_shared(graph, outer, weights, stages)
+    compile_model(outer, dest, source.stem)
+
+
+def prepare_shared(graph, outer, weights, stages):
+    digest = file_digest(weights)
     # One copy per backing file. Stages share this file independent of their
     # relative positions in the graph. Avoid a link to the source directory.
     saved = stages / (digest.hex() + ".bin")
     if not saved.exists():
         shutil.copyfile(weights, saved)
-    outer = model.Model(specificationVersion=8)
-    outer.description.CopyFrom(graph.description)
-    with tempfile.TemporaryDirectory(dir=dest) as path:
+    with tempfile.TemporaryDirectory(dir=stages.parent) as path:
         work = Path(path)
         (work / "weights").mkdir()
         os.link(saved, work / "weights" / "weight.bin")
         compiled = compile_model(graph, work, "program")
         for i, stage in enumerate(graph.pipeline.models):
-            key = hashlib.sha256(
-                digest + stage.SerializeToString(deterministic=True)
-            ).hexdigest()
-            f = outer.pipeline.models.add(specificationVersion=8)
-            f.description.CopyFrom(stage.description)
-            f.customModel.className = "EldenProgramStage"
-            f.customModel.parameters["stage"].stringValue = key
-            cost = int(stage.description.metadata.userDefined["weightBytes"])
-            f.customModel.parameters["weightBytes"].longValue = cost
-            if i:
-                previous = outer.pipeline.models[i - 1].customModel.parameters
-                previous["next"].stringValue = key
-                previous["nextBytes"].longValue = cost
-            target = stages / (key + ".mlmodelc")
+            target = register(outer, stage, digest, stages)
             if target.exists():
                 continue
             original = compiled / ("model" + str(i))
@@ -356,7 +519,6 @@ def prepare(source, dest, limit, *, pointwise=False):
                 blob.unlink()
                 blob.symlink_to(Path("../..") / saved.name)
             original.rename(target)
-    compile_model(outer, dest, source.stem)
 
 
 def main():
@@ -369,6 +531,17 @@ def main():
         action="store_true",
         help="lower compatible FP16 1x1 convolutions",
     )
+    parser.add_argument(
+        "--dense-weights",
+        action="store_true",
+        help="materialize FP16 lookup tables once and store per-stage weights",
+    )
+    parser.add_argument(
+        "--mapped-weights",
+        choices=("filters", "shared", "all"),
+        help="map FP16 filters, optionally including sibling or all right-hand "
+        "matrix operands (implies --dense-weights)",
+    )
     args = parser.parse_args()
     dest = args.output.resolve()
     if dest.exists() or len({p.name for p in args.programs}) != len(args.programs):
@@ -379,7 +552,14 @@ def main():
         work = Path(folder) / "build"
         work.mkdir()
         for p in args.programs:
-            prepare(p, work, args.budget_mib << 20, pointwise=args.pointwise)
+            prepare(
+                p,
+                work,
+                args.budget_mib << 20,
+                pointwise=args.pointwise,
+                dense_weights=args.dense_weights,
+                mapped_weights=args.mapped_weights,
+            )
         work.rename(dest)
 
 
