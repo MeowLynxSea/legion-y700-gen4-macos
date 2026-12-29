@@ -19,7 +19,59 @@
          Value v;
 --- a/compiler/matrix.cpp
 +++ b/compiler/matrix.cpp
-@@ -119,7 +119,9 @@
+@@ -84,26 +84,42 @@
+     auto *b = c.b();
+     c.t.stage.threadExecutionWidth = simdgroupThreads;
+     const unsigned threads = 2 * pairs, size = pairs * width, rows = size / threads, own = nir_component_mask(width);
++    // All peers in a row have the same low log2(width) bits of wanted:
++    // horizontal and XOR-8 exchanges change only pair, never row. Apply
++    // those swaps once locally, then exchange the already ordered values.
++    // This preserves the exact order of each lane's multiply-adds.
++    const Place place(b);
++    auto order = [&](nir_def *v, nir_def *mask, unsigned first, unsigned limit) {
++        for (unsigned bit = first; bit < limit; bit <<= 1) {
++            unsigned swapped[NIR_MAX_VEC_COMPONENTS];
++            for (unsigned n = 0; n < v->num_components; ++n) swapped[n] = n ^ bit;
++            v = nir_bcsel(b, nir_test_mask(b, mask, bit), nir_swizzle(b, v, swapped, v->num_components), v);
++        }
++        return v;
++    };
++    // Open floating fragments before they fan out. Packed integer words
++    // must still be exchanged as words. Leave render passes unchanged.
++    const bool local = c.t.entry.stage == shader::Stage::Compute && !c.t.isTile() &&
++                       left->num_components == width * rows && right->num_components == width * rows;
++    if (local) {
++        left = order(open(left, 0), place.row, 1, width);
++        right = open(right, 1);
++    }
+     // Lane n of the row is element width * pair ^ n: pair ^ 1 is the thread beside this one, and pair ^ 2 eight further.
+     std::vector<nir_def *> blocks{left, nir_quad_swap_horizontal(b, left)};
+     for (unsigned n = 2; n < pairs; ++n) blocks.push_back(nir_shuffle_xor(b, blocks[n - 2], nir_imm_int(b, 8)));
+-    for (nir_def *&block : blocks) block = open(block, 0);
+-    const Place place(b);
++    if (!local) for (nir_def *&block : blocks) block = open(block, 0);
+     nir_def *wanted = nir_ixor(b, place.row, nir_ishl_imm(b, place.pair, util_logbase2(width)));          // lane k from lane k ^ wanted
+     nir_def *orders[2], *sums[2];
+     for (unsigned r = 0; r < rows; ++r) {
+         nir_def *lanes[16];
+         for (unsigned n = 0; n < size; ++n) lanes[n] = nir_channel(b, blocks[n / width], r * width + n % width);
+-        orders[r] = nir_vec(b, lanes, size);
+-        for (unsigned bit = 1; bit < size; bit <<= 1) {
+-            unsigned swapped[16];
+-            for (unsigned n = 0; n < size; ++n) swapped[n] = n ^ bit;
+-            orders[r] = nir_bcsel(b, nir_test_mask(b, wanted, bit), nir_swizzle(b, orders[r], swapped, size), orders[r]);
+-        }
++        orders[r] = order(nir_vec(b, lanes, size), wanted, local ? width : 1, size);
+         sums[r] = nir_channels(b, sum, own << r * width);
+     }
+     for (unsigned k = 0; k < threads; ++k) {
+-        nir_def *held = open(k ? nir_shuffle_xor(b, right, nir_imm_int(b, (k & 3) << 1 | (k & 4) << 2)) : right, 1);
++        nir_def *held = k ? nir_shuffle_xor(b, right, nir_imm_int(b, (k & 3) << 1 | (k & 4) << 2)) : right;
++        if (!local) held = open(held, 1);
+         for (unsigned h = 0; h < rows; ++h)
+             for (unsigned r = 0; r < rows; ++r)
+                 sums[r] = add(sums[r], nir_channel(b, orders[r], k + h * threads), nir_channels(b, held, own << h * width));
+@@ -119,7 +135,9 @@
  template <unsigned pairs> Value multiplyPairs(const Call &c) {
      auto *b = c.b();
      llvm::Type *types[] = {c.operand(0)->getType(), c.operand(1)->getType(), c.operand(2)->getType(), c.call.getType()};
