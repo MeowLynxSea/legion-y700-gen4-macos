@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
+import struct
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.EldenMetalNPU.runtime.gpu_profile import summarize
+from tools.EldenMetalNPU.runtime.gpu_votes import ENTRY, HEADER, requests
 
 
 class TestGPUProfile(unittest.TestCase):
@@ -35,3 +37,24 @@ GPUCB 9 seen=2 sampled=2 skipped=0 redirected=0 ok=1"""
 
     def test_uninstrumented_control(self):
         self.assertEqual(summarize(["GPUPROFILE apple7=1 rate=0"])[1], [])
+
+
+class TestGPUVotes(unittest.TestCase):
+    def test_stopped_wrapped_ring(self):
+        header = HEADER.pack(0x31525445, 2, 24, 3, 0, 125, 3, 0, 5, 200)
+        trace = (header + ENTRY.pack(120, 8, 0xfffe010b, 0, 14 | 768 | 1000 << 16)
+                 + ENTRY.pack(130, 8, 0x8000010b, 1, 14 | 768 | 500 << 16)
+                 + ENTRY.pack(110, 8, 0xffff000b, 0, 14))
+        rows = requests(trace)
+        self.assertEqual([r[0] for r in rows], [110, 120, 130])
+        self.assertEqual([r[-2] for r in rows], ['', 65534, 32768])
+        self.assertEqual([r[-1] for r in rows], ['', 65534, ''])
+        for data in (trace[:-1], trace[:16] + bytes([1]) + trace[17:], b''):
+            with self.assertRaises((ValueError, struct.error)):
+                requests(data)
+
+    def test_missing_events_are_unknown(self):
+        header = HEADER.pack(0x31525445, 2, 24, 1, 0, 1, 1, 0, 1, 200)
+        self.assertEqual(requests(header + ENTRY.pack(120, 3, 1100, 0, 14)), [])
+        with self.assertRaises(ValueError):
+            requests(header + ENTRY.pack(120, 8, 0xfffe010b, 0, 14 | 256))
