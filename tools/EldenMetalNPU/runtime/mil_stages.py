@@ -125,7 +125,19 @@ def size(ty):
     return math.prod(ty[1]) * ({"fp16": 2, "fp32": 4}.get(ty[0], 4))
 
 
-def plan(lines, limit, *, pointwise=False, live_workspace=False, spatial_norm=False):
+def plan(
+    lines,
+    limit,
+    *,
+    pointwise=False,
+    live_workspace=False,
+    spatial_norm=False,
+    streaming_projections=False,
+    attention_matmul=False,
+    query_tiles=False,
+):
+    if streaming_projections and not (pointwise and live_workspace):
+        raise ValueError("Streaming projections require pointwise and live workspace")
 
     if (
         len(lines) < 7
@@ -200,6 +212,9 @@ def plan(lines, limit, *, pointwise=False, live_workspace=False, spatial_norm=Fa
         cuts,
         pointwise=pointwise,
         live_workspace=live_workspace,
+        streaming_projections=streaming_projections,
+        attention_matmul=attention_matmul,
+        query_tiles=query_tiles,
     )
 
 
@@ -251,6 +266,9 @@ def encode(
     *,
     pointwise=False,
     live_workspace=False,
+    streaming_projections=False,
+    attention_matmul=False,
+    query_tiles=False,
 ):
     from coremltools.proto import Model_pb2 as model
 
@@ -305,11 +323,35 @@ def encode(
             else:
                 from pointwise import lower
             before = sum(item[0] == "conv" for item in graph)
-            graph = lower(graph, types, attr, exports=outs if live_workspace else None)
+            graph = lower(
+                graph,
+                types,
+                attr,
+                exports=outs if live_workspace else None,
+                streaming=streaming_projections,
+            )
             print(
                 "pointwise projections",
                 before - sum(item[0] == "conv" for item in graph),
             )
+        if attention_matmul or query_tiles:
+            if __package__:
+                from .attention import lower as lower_attention
+            else:
+                from attention import lower as lower_attention
+            meta = stage.description.metadata.userDefined
+            if query_tiles:
+                graph, count = lower_attention(
+                    graph, types, attr, outs, query_bytes=64 << 20
+                )
+                if count:
+                    meta["queryTiles"] = str(count)
+                print("tiled attention chains", count)
+            if attention_matmul:
+                graph, count = lower_attention(graph, types, attr, outs)
+                if count:
+                    meta["attentionMatmuls"] = str(count * 2)
+                print("attention chains", count)
         for tag, outputs, refs, attrs in graph:
             o = b.operations.add()
             o.type = tag
@@ -516,6 +558,9 @@ def prepare(
     mapped_weights=None,
     live_workspace=False,
     spatial_norm=False,
+    streaming_projections=False,
+    attention_matmul=False,
+    query_tiles=False,
 ):
     from coremltools.proto import Model_pb2 as model
 
@@ -532,15 +577,17 @@ def prepare(
         pointwise=pointwise,
         live_workspace=live_workspace,
         spatial_norm=spatial_norm,
+        streaming_projections=streaming_projections,
+        attention_matmul=attention_matmul,
+        query_tiles=query_tiles,
     )
     weights = source / "weights" / "weight.bin"
     if len(graph.pipeline.models) < 2:
-        if not spatial_norm:
+        meta = graph.pipeline.models[0].description.metadata.userDefined
+        if not (spatial_norm or "attentionMatmuls" in meta or "queryTiles" in meta):
             raise ValueError("Graph fits a single stage. Use the original model")
         if dense_weights or mapped_weights:
-            raise ValueError(
-                "Single-stage conversion requires --spatial-norm and original weights"
-            )
+            raise ValueError("Single-stage conversion requires original weights")
         # No extra pipeline, custom model or mapping for a single native graph.
         with tempfile.TemporaryDirectory(dir=dest) as folder:
             work = Path(folder)
@@ -618,6 +665,21 @@ def main():
         help="reuse pointwise workspace estimates after the last consumer in a stage",
     )
     parser.add_argument(
+        "--streaming-projections",
+        action="store_true",
+        help="expose wide and tall matrices to bounded row and column waves",
+    )
+    parser.add_argument(
+        "--attention-matmul",
+        action="store_true",
+        help="lower closed pairs of attention contractions into batch matrix products",
+    )
+    parser.add_argument(
+        "--query-tiles",
+        action="store_true",
+        help="bound native FP32 attention scores by partitioning query rows",
+    )
+    parser.add_argument(
         "--spatial-norm",
         action="store_true",
         help="fuse closed FP32 spatial reduction chains into instance_norm",
@@ -636,6 +698,8 @@ def main():
     args = parser.parse_args()
     if args.live_workspace and not args.pointwise:
         parser.error("--live-workspace requires --pointwise")
+    if args.streaming_projections and not (args.pointwise and args.live_workspace):
+        parser.error("--streaming-projections requires --pointwise --live-workspace")
     dest = args.output.resolve()
     if dest.exists() or len({p.name for p in args.programs}) != len(args.programs):
         parser.error("Supply a new output and distinct model basenames")
@@ -652,6 +716,9 @@ def main():
                 pointwise=args.pointwise,
                 live_workspace=args.live_workspace,
                 spatial_norm=args.spatial_norm,
+                streaming_projections=args.streaming_projections,
+                attention_matmul=args.attention_matmul,
+                query_tiles=args.query_tiles,
                 dense_weights=args.dense_weights,
                 mapped_weights=args.mapped_weights,
             )

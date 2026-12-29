@@ -8,10 +8,14 @@ original activation. A non-unit step, grouping or unknown layout stays
 as conv. No slicing through the reduction dimension.
 """
 
-import itertools
 import json
 import math
 from collections import Counter, defaultdict
+
+if __package__:
+    from .matrix_ops import MatrixOps
+else:
+    from matrix_ops import MatrixOps
 
 
 def projection(inputs, output, types, literals):
@@ -59,7 +63,7 @@ def projection(inputs, output, types, literals):
     if "bias" in inputs and types[inputs["bias"][0]] != (t, (m,)):
         return None
     # Avoid extra transposes on small or unsupported GPU-only grids.
-    if c % 32 or c > 4096 or m <= 64 or b * h * r * c * m < (1 << 25):
+    if c % 32 or m <= 64 or b * h * r * c * m < (1 << 25):
         return None
     if max(b * h * r, c, m) > 0x7FFFFFFF:
         return None
@@ -85,12 +89,30 @@ def last_consumer(graph, exports):
     return last
 
 
-def lower(graph, types, attribute, *, workspace=64 << 20, exports=None):
+def fits_grid(rows, columns, depth, streaming):
+    """Match bounded queue work. No batch or reduction is unrolled in MIL."""
+    if 2 * max(rows * columns, rows * depth, depth * columns) > 0xFFFFFFFF:
+        return False
+    panels = math.ceil(columns / 1024) * math.ceil(depth / 1024)
+    if panels <= 4 and rows <= 4 * 512:
+        return True
+    # StreamPlan budgets the offloaded suffix. One full row band must
+    # fit. The GPU may retain any longer prefix without growing the arena.
+    return (
+        streaming
+        and rows >= 512
+        and rows % 32 == 0
+        and not 0 < columns % 1024 < 8
+        and panels <= 256
+    )
+
+
+def lower(
+    graph, types, attribute, *, workspace=64 << 20, exports=None, streaming=False
+):
     """Work on SSA operations. Never change a user-visible stage interface."""
-    used = set(types)
-    types = types.copy()
-    result = []
-    constants = {}
+    builder = MatrixOps(types, "projection")
+    result, types = builder.graph, builder.types
     matrices = {}
     literals = {}
     permutations = {}
@@ -98,44 +120,9 @@ def lower(graph, types, attribute, *, workspace=64 << 20, exports=None):
     reads = Counter(
         ref for _, _, inputs, _ in graph for args in inputs.values() for ref in args
     )
-    serial = itertools.count()
     # Without an explicit stage interface assume all results escape.
     last = last_consumer(graph, exports) if exports is not None else {}
     releases = defaultdict(int)
-
-    def fresh():
-        while True:
-            name = f"projection_{next(serial)}"
-            if name not in used:
-                used.add(name)
-                return name
-
-    def emit(tag, bindings, refs):
-        name = next(iter(bindings))
-        types.update(bindings)
-        result.append((tag, bindings, refs, f'name = tensor<string, []>("{name}")'))
-        return name
-
-    def const(value):
-        key = json.dumps(value)
-        if key not in constants:
-            name = fresh()
-            kind = "bool" if isinstance(value, bool) else "int32"
-            dim = (len(value),) if isinstance(value, list) else ()
-            shape = list(dim)
-            fields = f'name = tensor<string, []>("{name}"), val = tensor<{kind}, {shape}>({key})'
-            result.append(("const", {name: (kind, dim)}, {}, fields))
-            types[name] = (kind, dim)
-            constants[key] = name
-        return [constants[key]]
-
-    def one(tag, dimensions, *, dest=None, **refs):
-        return emit(tag, {dest or fresh(): ("fp16", tuple(dimensions))}, refs)
-
-    def reshape(x, shape):
-        if math.prod(types[x][1]) != math.prod(shape):
-            raise ValueError("reshape volume")
-        return one("reshape", shape, x=[x], shape=const(list(shape)))
 
     for pos, item in enumerate(graph):
         workspace += releases.pop(pos, 0)
@@ -170,7 +157,6 @@ def lower(graph, types, attribute, *, workspace=64 << 20, exports=None):
         # Do not unroll spatial maps in MIL. The Metal scheduler can
         # bound its tail independently, without replicating weight users
         # and forcing the compiler to allocate every intermediate tile.
-        packets = math.ceil(c / 1024) * math.ceil(m / 1024)
         x = refs["x"][0]
         # Charge even intermediate outputs that may fuse away. Charge
         # each spatial permutation once. A low FLOP/byte contraction
@@ -178,8 +164,7 @@ def lower(graph, types, attribute, *, workspace=64 << 20, exports=None):
         temp = 2 * rows * (m + (0 if x in matrices else c))
         traffic = c * m + rows * (c + m)
         if (
-            packets > 4
-            or rows > 4 * 512
+            not fits_grid(rows, m, c, streaming)
             # A row tail must preserve the last workgroup. A 32-row
             # boundary is necessary even for the smaller grid variant.
             # The driver checks the actual (32 or 64) stride again.
@@ -201,14 +186,16 @@ def lower(graph, types, attribute, *, workspace=64 << 20, exports=None):
         if x not in matrices:
             nhwc = permutations.get(x)
             if types.get(nhwc) != ("fp16", (b, h, r, c)):
-                nhwc = one("transpose", (b, h, r, c), x=[x], perm=const([0, 2, 3, 1]))
-            matrices[x] = reshape(nhwc, (rows, c))
+                nhwc = builder.one(
+                    "transpose", (b, h, r, c), x=[x], perm=builder.const([0, 2, 3, 1])
+                )
+            matrices[x] = builder.reshape(nhwc, (rows, c))
         weight = refs["weight"][0]
         # Remove singleton kernel axes in the palette descriptor itself.
         # No decoding, byte changes, new use or duplicated weight file.
         # A weight used elsewhere keeps its original layout.
         folded = False
-        if weight in palettes and reads[weight] == 1:
+        if weight in palettes and reads[weight] == 1 and weight not in (exports or ()):
             pos = palettes[weight]
             tag, _, args, fields = result[pos]
             old = f"shape = tensor<uint32, [4]>([{m}, {c}, 1, 1])"
@@ -223,17 +210,16 @@ def lower(graph, types, attribute, *, workspace=64 << 20, exports=None):
                 )
                 folded = True
         if not folded:
-            weight = reshape(weight, (m, c))
-        product = one(
-            "matmul",
-            (rows, m),
-            x=[matrices[x]],
-            y=[weight],
-            transpose_x=const(False),
-            transpose_y=const(True),
-        )
+            weight = builder.reshape(weight, (m, c))
+        product = builder.matmul(matrices[x], weight, (rows, m), transpose_y=True)
         if "bias" in refs:
-            product = one("add", (rows, m), x=[product], y=refs["bias"])
-        hwc = reshape(product, (b, h, r, m))
-        one("transpose", (b, m, h, r), dest=out, x=[hwc], perm=const([0, 3, 1, 2]))
+            product = builder.one("add", (rows, m), x=[product], y=refs["bias"])
+        hwc = builder.reshape(product, (b, h, r, m))
+        builder.one(
+            "transpose",
+            (b, m, h, r),
+            dest=out,
+            x=[hwc],
+            perm=builder.const([0, 3, 1, 2]),
+        )
     return result

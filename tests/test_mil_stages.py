@@ -253,6 +253,309 @@ class PointwiseLowering(unittest.TestCase):
         )
         self.assertEqual(sum(op[0] == "matmul" for op in ops), 2)
 
+    def test_streaming_keeps_one_matrix_and_weight_view(self):
+        from tools.EldenMetalNPU.runtime.mil_stages import attr
+        from tools.EldenMetalNPU.runtime.pointwise import lower
+
+        for rows, channels, features in (
+            (576, 1792, 6208),
+            (512, 4576, 768),
+            (3104, 512, 384),
+        ):
+            with self.subTest(shape=(rows, channels, features)):
+                self.types.update(
+                    x=("fp16", (2, channels, rows // 2, 1)),
+                    w=("fp16", (features, channels, 1, 1)),
+                    b=("fp16", (features,)),
+                    y=("fp16", (2, features, rows // 2, 1)),
+                )
+                graph = [self.node()]
+                self.assertEqual(lower(graph, self.types, attr), graph)
+                size = 2 * rows * (channels + features)
+
+                def run(budget, graph=graph):
+                    return lower(
+                        graph,
+                        self.types,
+                        attr,
+                        exports={"y"},
+                        streaming=True,
+                        workspace=budget,
+                    )
+
+                self.assertEqual(run(size - 1), graph)
+                output = run(size)
+                self.assertEqual(
+                    [t for t, *_ in output if t != "const"],
+                    [
+                        "transpose",
+                        "reshape",
+                        "reshape",
+                        "matmul",
+                        "add",
+                        "reshape",
+                        "transpose",
+                    ],
+                )
+                self.assertEqual(output[-1][1], {"y": self.types["y"]})
+                self.assertEqual(
+                    sum(args.get("x") == ["w"] for _, _, args, _ in output), 1
+                )
+
+    def test_streaming_rejects_invalid_or_excessive_work(self):
+        from tools.EldenMetalNPU.runtime.pointwise import fits_grid
+
+        for rows, cols, depth in [
+            (480, 8192, 512),
+            (513, 5120, 1024),
+            (1024, 4097, 512),
+            (512, 16384, 16416),  # 272 panels per band
+            (1048576, 2048, 1024),  # output exceeds the descriptor
+        ]:
+            self.assertFalse(fits_grid(rows, cols, depth, True))
+        self.assertTrue(fits_grid(32768, 1024, 4096, True))
+        self.assertTrue(fits_grid(32768, 1024, 4128, True))  # GPU retains a prefix
+        with self.assertRaisesRegex(ValueError, "live workspace"):
+            plan([], 1024, pointwise=True, streaming_projections=True)
+
+
+class AttentionLowering(unittest.TestCase):
+    def setUp(self):
+        self.types = {
+            "k": ("fp16", (3, 11, 1, 4)),
+            "q": ("fp16", (3, 4, 1, 17)),
+            "v": ("fp16", (3, 7, 1, 11)),
+            "scale": ("fp16", ()),
+            "axis": ("int32", ()),
+            "e": ("string", ()),
+            "f": ("string", ()),
+            "attention_0": ("fp16", ()),
+        }
+        self.types.update(dict.fromkeys(["s", "t", "p"], ("fp16", (3, 11, 1, 17))))
+        self.types["z"] = ("fp16", (3, 7, 1, 17))
+
+        def node(tag, name, **args):
+            return tag, {name: self.types[name]}, args, ""
+
+        def const(name, val):
+            return (
+                "const",
+                {name: self.types[name]},
+                {},
+                f"val = tensor<{self.types[name][0]}, []>({val})",
+            )
+
+        self.graph = [
+            const("e", '"axhc,achy->axhy"'),
+            const("f", '"avhx,axhy->avhy"'),
+            const("axis", "-3"),
+            node("einsum", "s", values=["k", "q"], equation=["e"]),
+            node("mul", "t", x=["s"], y=["scale"]),
+            node("softmax", "p", x=["t"], axis=["axis"]),
+            node("einsum", "z", values=["v", "p"], equation=["f"]),
+        ]
+
+    def convert(self, graph=None, exports=("z",)):
+        from tools.EldenMetalNPU.runtime.attention import lower
+        from tools.EldenMetalNPU.runtime.mil_stages import attr
+
+        return lower(self.graph if graph is None else graph, self.types, attr, exports)
+
+    def test_retain_unknown_or_escaping_chain(self):
+        for escaped in ("s", "t", "p"):
+            self.assertEqual(self.convert(exports={"z", escaped}), (self.graph, 0))
+        for index, token, replacement in [
+            (0, "axhc", "axhh"),
+            (1, "avhy", "ayhv"),
+            (2, "-3", "-1"),
+        ]:
+            item = self.graph[index]
+            graph = self.graph.copy()
+            graph[index] = (*item[:3], item[3].replace(token, replacement))
+            self.assertEqual(self.convert(graph), (graph, 0))
+        for extra in [
+            ("identity", {"other": self.types["s"]}, {"x": ["s"]}, ""),
+            ("custom", {"other": self.types["k"]}, {"x": ["k"]}, ""),
+        ]:
+            graph = self.graph[:-1] + [extra, self.graph[-1]]
+            self.assertEqual(self.convert(graph), (graph, 0))
+        for key, bad in [
+            ("scale", ("fp16", (1,))),
+            ("q", ("fp16", (3, 4, 2, 17))),
+            ("v", ("fp16", (1, 7, 1, 11))),
+            ("k", ("fp32", (3, 11, 1, 4))),
+        ]:
+            prev = self.types[key]
+            self.types[key] = bad
+            self.assertEqual(self.convert(), (self.graph, 0))
+            self.types[key] = prev
+
+    def test_head_local_order_and_input_lifetime(self):
+        # Two heads share key/query inputs while consuming different scores.
+        def sibling(item):
+            tag, out, refs, attrs = item
+            old = next(iter(out))
+            self.types[old + "2"] = self.types[old]
+            return (
+                tag,
+                {old + "2": self.types[old]},
+                {
+                    k: [a + "2" if a in ("s", "t", "p") else a for a in group]
+                    for k, group in refs.items()
+                },
+                attrs,
+            )
+
+        graph = self.graph[:3] + [
+            q for item in self.graph[3:] for q in (item, sibling(item))
+        ]
+        result, n = self.convert(graph, {"z", "z2"})
+        self.assertEqual(n, 2)
+        ops = [op for op, *_ in result if op not in ("const", "reshape")]
+        self.assertEqual(ops, ["matmul", "mul", "softmax", "matmul"] * 2)
+        self.assertEqual(
+            [next(iter(out)) for _, out, _, _ in result if "z" in out or "z2" in out],
+            ["z", "z2"],
+        )
+        self.assertNotIn(
+            "attention_0", {key for _, outputs, _, _ in result for key in outputs}
+        )
+
+    def test_batched_scores_match_einsum(self):
+        import json
+
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy is optional outside the Core ML preparation tools")
+        rng = np.random.default_rng(0)
+        data = {
+            name: rng.standard_normal(self.types[name][1]).astype(np.float32)
+            for name in ("k", "q", "v")
+        }
+        data["scale"] = 0.125
+
+        def softmax(a, axis):
+            s = np.exp(a - a.max(axis, keepdims=True))
+            return s / s.sum(axis, keepdims=True)
+
+        s = np.einsum("axhc,achy->axhy", data["k"], data["q"])
+        expected = np.einsum(
+            "avhx,axhy->avhy", data["v"], softmax(s * data["scale"], 1)
+        )
+        result, n = self.convert()
+        self.assertEqual(n, 1)
+        for op, outs, refs, attrs in result:
+            name = next(iter(outs))
+            args = {k: data[v[0]] for k, v in refs.items()}
+            if op == "const":
+                data[name] = json.loads(attrs.rsplit(">(", 1)[1][:-1])
+                continue
+            if op == "reshape":
+                y = args["x"].reshape(args["shape"])
+            elif op == "matmul":
+                self.assertFalse(args["transpose_x"] or args["transpose_y"])
+                y = args["x"] @ args["y"]
+            elif op == "mul":
+                y = args["x"] * args["y"]
+            elif op == "softmax":
+                y = softmax(args["x"], args["axis"])
+            else:
+                self.fail(op)
+            self.assertEqual(y.shape, outs[name][1])
+            data[name] = y
+        np.testing.assert_allclose(data["z"], expected, rtol=1e-5, atol=1e-6)
+
+
+class QueryTiles(unittest.TestCase):
+    def setUp(self):
+        self.types = {
+            "q": ("fp32", (2, 3, 17, 3)),
+            "k": ("fp32", (2, 3, 53, 3)),
+            "v": ("fp32", (2, 3, 53, 4)),
+            "c": ("fp32", (2, 3, 17, 4)),
+            "s": ("fp32", (2, 3, 17, 53)),
+            "p": ("fp32", (2, 3, 17, 53)),
+        }
+
+        def op(tag, out, **refs):
+            return tag, {out: self.types[out]}, {k: [v] for k, v in refs.items()}, ""
+
+        def const(key, kind, val):
+            self.types[key] = (kind, ())
+            return (
+                "const",
+                {key: self.types[key]},
+                {},
+                f"val = tensor<{kind}, []>({val})",
+            )
+
+        self.graph = [
+            const("off", "bool", "false"),
+            const("on", "bool", "true"),
+            const("last", "int32", "-1"),
+            op("matmul", "s", x="q", y="k", transpose_x="off", transpose_y="on"),
+            op("softmax", "p", x="s", axis="last"),
+            op("matmul", "c", x="p", y="v", transpose_x="off", transpose_y="off"),
+        ]
+        self.row = 2 * 3 * 53 * 4
+
+    def convert(self, rows=5, outputs=("c",)):
+        from tools.EldenMetalNPU.runtime.attention import lower
+        from tools.EldenMetalNPU.runtime.mil_stages import attr
+
+        return lower(self.graph, self.types, attr, outputs, query_bytes=rows * self.row)
+
+    def test_complete_softmax_rows_partial_tail_and_shared_operands(self):
+        import json
+
+        graph, changed = self.convert()
+        self.assertEqual(changed, 1)
+        literals = {
+            next(iter(out)): json.loads(fields.rsplit(">(", 1)[1][:-1])
+            for op, out, _, fields in graph
+            if op == "const"
+        }
+        slices = [refs for op, _, refs, _ in graph if op == "slice_by_size"]
+        self.assertEqual([literals[x["begin"][0]][-2] for x in slices], [0, 5, 10, 15])
+        self.assertEqual([literals[x["size"][0]][-2] for x in slices], [5, 5, 5, 2])
+        self.assertEqual(
+            [next(iter(out.values())) for op, out, _, _ in graph if op == "softmax"],
+            [("fp32", (2, 3, r, 53)) for r in (5, 5, 5, 2)],
+        )
+        self.assertEqual(
+            [args["y"][0] for op, _, args, _ in graph if op == "matmul"], ["k", "v"] * 4
+        )
+        self.assertEqual(graph[-1][:2], ("concat", {"c": self.types["c"]}))
+        self.assertEqual(literals[graph[-1][2]["axis"][0]], 2)
+
+    def test_no_split_for_masked_escaping_or_excessive_work(self):
+        for rows in (1, 17):
+            self.assertEqual(self.convert(rows), (self.graph, 0))
+        for name in ("s", "p"):
+            self.assertEqual(self.convert(outputs=("c", name)), (self.graph, 0))
+        self.graph[4][2]["x"] = ["masked"]
+        self.types["masked"] = self.types["s"]
+        self.graph.insert(
+            4, ("add", {"masked": self.types["s"]}, {"x": ["s"], "y": ["mask"]}, "")
+        )
+        self.assertEqual(self.convert(), (self.graph, 0))
+
+    def test_preserve_fp16_native_reduction(self):
+        for name, (dtype, dims) in self.types.items():
+            if dtype == "fp32":
+                self.types[name] = ("fp16", dims)
+        for _, outputs, _, _ in self.graph:
+            outputs.update({name: self.types[name] for name in outputs})
+        self.assertEqual(self.convert(), (self.graph, 0))
+
+    def test_preserve_unknown_transposes_and_reduction_axes(self):
+        self.graph[3][2]["transpose_x"] = ["off_unknown"]
+        self.assertEqual(self.convert(), (self.graph, 0))
+        self.graph[3][2]["transpose_x"] = ["off"]
+        self.graph[2] = (*self.graph[2][:3], "val = tensor<int32, []>(2)")
+        self.assertEqual(self.convert(), (self.graph, 0))
+
 
 class PaletteMaterialization(unittest.TestCase):
     def setUp(self):
