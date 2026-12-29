@@ -63,7 +63,7 @@ tools/EldenMetalNPU/build/planeprobe
 
 ## 系统驱动与隔离实验的适配范围
 
-[GPU 耗时分析与复测](GPU_DIAGNOSIS.md)拆分了历史去噪的队列空档、GPU 忙碌及矩阵吞吐，并说明如何在纯 GPU 下单独对照家族声明和采样实际着色器。
+[GPU 耗时分析与复测](GPU_DIAGNOSIS.md)拆分了历史去噪的队列空档、GPU 忙碌及矩阵吞吐，并记录保留 Apple7 的浮点矩阵展开、二维复制、内核带宽请求及两份签名插件的离线对照。
 
 * [驱动补丁](runtime/v1.patch) 按 v1 的 `StageArguments::Rest` 写入参数表，处理 imageblock 的共享内存边界。遇到动态步长、tile、间接区域、间接资源或在提交时遇到回调、等待、信号、显示表面，会保留原始矩阵网格。普通非 NPU 包和参考包只使用 [SDK 声明适配](runtime/sdk.patch)。
 * [原生网格](runtime/NativeGrid.h) 接受直接二维分派及无动态线程组内存的任务。除带步长的布局外，支持三个内联 32 位范围（行数、列数、内积长度）和三个大小精确的缓冲区（按行存储的权重、输入、输出）。按列截取时要求完整线程组。并发编码器的分工在向后续任务发布结果前完成同步。
@@ -170,6 +170,7 @@ bash runtime/build.sh
 
 ```sh
 bash runtime/check.sh
+python3 -B runtime/check_air.py "$TURNIP"
 bash runtime/build.sh
 python3 -B runtime/driver.py "$TURNIP" "$OUT/experiment" "$MESA_INCLUDE" "$ADRENO" --simdgroup-trial
 python3 -B runtime/driver.py "$TURNIP" "$OUT/reference" "$MESA_INCLUDE" "$ADRENO" --reference
