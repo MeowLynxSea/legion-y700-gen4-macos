@@ -9,7 +9,7 @@
  #include <vector>
 
  NS_ASSUME_NONNULL_BEGIN
-@@ -86,6 +87,14 @@
+@@ -86,6 +87,17 @@
      uint64_t _origin;
      VkPipeline _pipeline;
      StageInterface _kernel;
@@ -17,6 +17,9 @@
 +    AdrenoComputePipeline *_Nullable _dots[4];
 +    std::atomic<int> _dotState[4];
 +    elden::compute::VectorDecision _vectorDecision;
++#ifdef ELDEN_GPU_PROFILE
++    std::atomic<uint64_t> _profileID;
++#endif
 +#endif
 +    elden::compute::PlaneCosts _planeCosts[4];
 +    elden::compute::Balance _balance;
@@ -125,7 +128,7 @@
  #include <algorithm>
  #include <stdlib.h>
 
-@@ -60,7 +61,17 @@
+@@ -60,7 +61,21 @@
  - (NSUInteger)featureProfile { return macFeatureProfile; }
  - (void)initLimits { *const_cast<MTLDeviceLimits *>(self.limits) = limitsFor(_gpu); }
 
@@ -138,6 +141,10 @@
 +#else
 +    const bool experimental=false;
 +#endif
++#ifdef ELDEN_GPU_PROFILE
++    // Keep the GPU vector lowering unchanged. Vary only the family responses.
++    if (std::getenv("ELDEN_PROFILE_NATIVE")) return std::ranges::find(families, family) != std::end(families);
++#endif
 +    if (experimental && family>=MTLGPUFamilyApple4 && family<=MTLGPUFamilyApple7) return YES;
 +    return std::ranges::find(families, family) != std::end(families);
 +}
@@ -146,15 +153,18 @@
      // MTLFeatureSet_iOS_GPUFamily1_v1 to iOS_GPUFamily5_v1 are Apple families at a system version; 10000 up are the Mac's.
 --- a/driver/Recording.h
 +++ b/driver/Recording.h
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,10 @@
  #import "Barriers.h"
  #import "Upkeep.h"
 
 +#include "elden/runtime/Unified.h"
++#ifdef ELDEN_GPU_PROFILE
++#include "elden/runtime/GPUProfile.h"
++#endif
  #include <initializer_list>
  #include <memory>
  #include <os/lock.h>
-@@ -22,12 +23,51 @@
+@@ -22,12 +26,54 @@
      QueueCall _Nullable call;                          // before all of it
      VkCommandBuffer _Nullable commands;
      std::vector<adreno::EventPoint> waits, signals;
@@ -199,6 +209,9 @@
      explicit Recording(AdrenoDevice *device);
      ~Recording();
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
++#ifdef ELDEN_GPU_PROFILE
++    elden::compute::GPUProfile gpuProfile;
++#endif
 +    Segment &currentSegment() { return _segments.back(); }
 +    elden::compute::Comparison &vectorCheck() { return _segments.back().comparison; }
 +#endif
@@ -219,6 +232,14 @@
          record(segment.commands, everything);
          if (vkEndCommandBuffer(segment.commands) != VK_SUCCESS) failWithoutMemoryFor(@"commands");
      }
+@@ -125,4 +129,7 @@
+     }
++#ifdef ELDEN_GPU_PROFILE
++    gpuProfile.finish(ran && !_failure);
++#endif
+     if (meshMemory && ran && !_failure)
+         if (NSString *shortage = meshMemory->shortage()) failWith(commandBufferError(MTLCommandBufferErrorOutOfMemory, shortage));
+     meshMemory.reset();
 --- a/driver/Dispatches.h
 +++ b/driver/Dispatches.h
 @@ -35,6 +35,7 @@
@@ -282,7 +303,7 @@
      if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
      if (_arguments.changed()) _coded = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
      const uint32_t *size = asked.threadsPerThreadgroup;
-@@ -118,6 +140,250 @@
+@@ -118,6 +140,260 @@
          push(shader::recordAddressOffset(shader::Stage::Compute), written);
          _arguments.written();
      }
@@ -323,6 +344,9 @@
 +#endif
 +    if (vectors && eligible && _arguments->vectorAddress &&
 +        vectorProduct(_recording,_bound,*_arguments,dispatch)) {
++#ifdef ELDEN_GPU_PROFILE
++        if (sampleRate()) ++_recording.gpuProfile.redirected;
++#endif
 +        _bound=nil;
 +        _arguments.rewrite();
 +        return;
@@ -530,10 +554,17 @@
 +        }
 +    }
 +#endif
++#ifdef ELDEN_GPU_PROFILE
++    uint64_t clockEnd=_recording.gpuProfile.before(_recording.upkeep,commands,_bound,dispatch,
++                                                   nd ? _arguments->shape : nullptr);
++#endif
      adreno::dispatch(commands, dispatch);
++#ifdef ELDEN_GPU_PROFILE
++    if (clockEnd) adreno::writeTimestamp(commands,clockEnd,true);
++#endif
  }
 
-@@ -153,6 +419,7 @@
+@@ -153,6 +429,7 @@
 
  // The command processor cannot divide a grid into threadgroups, so the GPU first writes a command from the arguments.
  void Dispatches::dispatchThreadsIndirect(uint64_t arguments) {
@@ -541,7 +572,7 @@
      if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
      AdrenoComputePipeline *fitting = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
      if (!(fitting = [fitting pipelineForCommandsIn:_recording])) return;
-@@ -209,6 +476,7 @@
+@@ -209,6 +486,7 @@
      return true;
  }
  bool Dispatches::execute(AdrenoIndirectCommands *commands, NSRange range) {
@@ -549,7 +580,7 @@
      if (![commands dispatches:range] || (commands->_inheritsPipeline && !_pipeline)) return false;
      const adreno::CommandRange some = {commands->_buffer->_address, commands->_layout.stride, uint32_t(range.location), uint32_t(range.length)};
      const shader::KernelPipeline *pipeline;
-@@ -216,6 +484,7 @@
+@@ -216,6 +494,7 @@
      return true;
  }
  bool Dispatches::execute(AdrenoIndirectCommands *commands, uint64_t range, AdrenoMemory *memory) {
@@ -557,7 +588,7 @@
      const NSRange all = NSMakeRange(0, commands.size);
      if (![commands dispatches:all] || (commands->_inheritsPipeline && !_pipeline)) return false;
      const shader::KernelPipeline *pipeline;
-@@ -227,11 +496,13 @@
+@@ -227,11 +506,13 @@
  // ---- order
 
  void Dispatches::use(AdrenoMemory *memory, bool written) {
@@ -772,7 +803,7 @@
  #import "ArgumentBuffer.h"
  #import "Buffer.h"
  #import "CounterSamples.h"
-@@ -98,7 +101,19 @@
+@@ -98,7 +101,22 @@
 
  - (instancetype)initWithAccelerator:(io_service_t)accelerator {
      if (!(self = [super init]) || !(_gpu = adreno::open(accelerator)) || !(_queue = adreno::makeQueue(_gpu))) return nil;
@@ -788,6 +819,9 @@
 +                         elden::compute::mode()==elden::compute::Mode::Parallel &&
 +#endif
 +                         self.limits->maxTotalComputeThreadsPerThreadgroup>=1024;
++#ifdef ELDEN_GPU_PROFILE
++    fprintf(stderr,"GPUPROFILE apple7=%u rate=%u\n",unsigned([self supportsFamily:MTLGPUFamilyApple7]),elden::compute::sampleRate());
++#endif
 +#endif
      _surfaces = [NSMapTable strongToWeakObjectsMapTable];
      _specialTextures = [NSMapTable strongToWeakObjectsMapTable];

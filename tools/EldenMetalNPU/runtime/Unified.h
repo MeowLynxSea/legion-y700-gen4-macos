@@ -34,7 +34,9 @@ inline bool profileEligible(bool matrix) {
 // to the compositor, or to an application that didn't select the trial.
 enum class Mode { Default, GPU, Audit, Serial, Fixed, Parallel };
 inline Mode mode() {
-#ifdef ELDEN_ISOLATED_COMPARE
+#ifdef ELDEN_GPU_PROFILE
+    return Mode::GPU;
+#elif defined(ELDEN_ISOLATED_COMPARE)
     static const bool gpuOnly=std::getenv("TEST_GPU_ONLY")!=nullptr;
     if (gpuOnly) return Mode::GPU;
 #endif
