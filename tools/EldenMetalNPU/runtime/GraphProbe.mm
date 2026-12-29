@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // A direct Metal graph. Score projection -> attention is a true dependency.
-// The following image and row operations can all cross that dependency.
+// The following image and row operations and their two-stage residual
+// chain can cross that dependency. The final merge needs both sides.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -64,6 +65,10 @@ kernel void branches(constant uint &op [[buffer(0)]],device const float *x [[buf
     }
     out[i]=y;
 }
+kernel void residual(device const float *x [[buffer(0)]],device const float *skip [[buffer(1)]],
+                     device float *y [[buffer(2)]],uint i [[thread_position_in_grid]]) {
+    y[i]=x[i]+0.5f*skip[i];
+}
 )metal";
 
 static double reference(unsigned op,unsigned i,const float *x) {
@@ -104,11 +109,12 @@ int main() {
         };
         auto q=[gpu newCommandQueue];
         auto project=pipeline(@"scores"),consume=pipeline(@"attention"),branch=pipeline(@"branches");
+        auto add=pipeline(@"residual");
         auto buffer=[&](unsigned bytes){return [gpu newBufferWithLength:bytes options:MTLResourceStorageModeShared];};
         constexpr unsigned rows=256,cols=1024,k=768;
         const unsigned dims[]={rows,cols,k};
         auto query=buffer(rows*k*2),output=buffer(rows*cols*4),value=buffer(cols*4),result=buffer(rows*4);
-        if (!q || !project || !consume || !branch || !query || !output || !value || !result) return 3;
+        if (!q || !project || !consume || !branch || !add || !query || !output || !value || !result) return 3;
         id<MTLBuffer> weights[3],branches[8];
         for (unsigned l=0;l<3;l++) {
             weights[l]=buffer(cols*k*2);
@@ -117,6 +123,8 @@ int main() {
             for (unsigned i=0;i<cols*k;i++) w[i]=(int(i/k%5)-2+int(l))*0.25f;
         }
         for (auto &y:branches) {y=buffer(cols*4);if (!y) return 3;}
+        auto first=buffer(cols*4),second=buffer(cols*4),merged=buffer(rows*4);
+        if (!first || !second || !merged) return 3;
         auto x=static_cast<__fp16 *>(query.contents);
         auto v=static_cast<float *>(value.contents);
         for (unsigned i=0;i<rows*k;i++) x[i]=(i/k%4+1)/16.f;
@@ -134,6 +142,9 @@ int main() {
             memset(output.contents,0xff,output.length);
             memset(result.contents,0xff,result.length);
             for (auto &y:branches) memset(y.contents,0xff,y.length);
+            memset(first.contents,0xff,first.length);
+            memset(second.contents,0xff,second.length);
+            memset(merged.contents,0xff,merged.length);
             auto enc=[cb computeCommandEncoder];
             [enc setComputePipelineState:project];
             [enc setBytes:dims length:sizeof dims atIndex:0];
@@ -153,6 +164,18 @@ int main() {
                 [enc setBuffer:branches[i] offset:0 atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(cols/32,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             }
+            // Alternate between a schedulable chain and an explicit cut.
+            if (t%2) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:add];
+            auto residual=[&](id<MTLBuffer> a,id<MTLBuffer> b,id<MTLBuffer> y,unsigned count) {
+                [enc setBuffer:a offset:0 atIndex:0];
+                [enc setBuffer:b offset:0 atIndex:1];
+                [enc setBuffer:y offset:0 atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(count/32,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            };
+            residual(branches[0],branches[2],first,cols);
+            residual(first,branches[5],second,cols);
+            residual(second,result,merged,rows);
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -176,6 +199,17 @@ int main() {
                 if (!(err<1e-4)) return 6;
                 peak=std::max(peak,err);
             }
+            for (unsigned i=0;i<cols;i++) {
+                const double a=reference(0,i,v)+0.5*reference(2,i,v);
+                const double b=a+0.5*reference(5,i,v);
+                auto check=[&](id<MTLBuffer> y,double expected) {
+                    double err=std::abs(static_cast<float *>(y.contents)[i]-expected);
+                    peak=std::max(peak,err);
+                    return err<1e-4;
+                };
+                if (!check(first,a) || !check(second,b) ||
+                    (i<rows && !check(merged,b+0.5*context[i]))) return 8;
+            }
             for (unsigned op=0;op<8;op++) {
                 auto actual=static_cast<float *>(branches[op].contents);
                 for (unsigned i=0;i<cols;i++) {
@@ -185,6 +219,6 @@ int main() {
                 }
             }
         }
-        printf("PASS graph layers=3 rounds=15 branches=8 peak=%.9g\n",peak);
+        printf("PASS graph layers=3 rounds=15 branches=8 peak=%.9g chain=2\n",peak);
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <algorithm>
+#include "Stream.h"
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -84,7 +85,6 @@ inline bool apart(const void *a,uint64_t na,const void *b,uint64_t nb) {
     return x<y ? y-x>=na : x-y>=nb;
 }
 
-constexpr unsigned tile=1024, height=tile/2, group=64;
 enum class Format { Q8, Half };
 struct Product {
     unsigned rows,columns,depth,first,gpuColumns;
@@ -101,7 +101,9 @@ struct Product {
     // Multiple equal-height bands reuse the same packet addresses.
     // A banded grid may start at row zero and still needs a Y witness.
     unsigned bands=1;
-    bool splitRows() const {return rowBase || bands>1;}
+    StreamPlan stream() const {return {bands,columns,depth};}
+    bool streaming() const {return halfOutput && (bands>1 || stream().packets()>ELDEN_QSLOTS);}
+    bool splitRows() const {return rowBase || streaming();}
     unsigned gpuRows() const {return splitRows() ? rowBase+group : rows;}
     unsigned prefixGroupsInput() const {return splitRows() ? gpuRows() : gpuColumns;}
     uint64_t elements() const { return uint64_t(rows)*(columns-gpuColumns); }
@@ -267,37 +269,41 @@ struct Balance {
     // The ordinary suffix plan is always available. Extend it backwards
     // only after validating the original full operand spans in arrayProduct.
     // Measure one full GPU dispatch before using the first banded result.
-    std::atomic<int> bandsQualified{0};
+    std::atomic<int> bandsQualified{0},wideQualified{0},carryQualified{0};
+    std::atomic<int> &streamState(StreamPlan plan) {
+        return plan.parts()>ELDEN_QSLOTS ? carryQualified :
+            plan.panels()*plan.parts()>ELDEN_QSLOTS ? wideQualified : bandsQualified;
+    }
     std::atomic<unsigned> bandRate{0},bandOverhead{0};
-    unsigned rowBands(const Product &p,unsigned count) const {
-        if (!p.halfOutput || p.rows!=height || p.bands!=1 || p.rowBase<height ||
-            p.rowBase>3*height || p.rowBase%32 || p.first || !count || count>4 ||
-            // Each panel needs a complete independent 8-column check.
-            (p.columns%tile && p.columns%tile<8) ||
-            count!=chunks(p)*((p.columns+tile-1)/tile) || bandsQualified.load()<0)
+    unsigned rowBands(const Product &p,unsigned count) {
+        if (!count || count>StreamPlan::maxPackets) return 1;
+        const unsigned limit=std::min(1+p.rowBase/height,StreamPlan::maxPackets/count);
+        const StreamPlan plan{limit,p.columns,p.depth};
+        if (!p.halfOutput || p.rows!=height || p.bands!=1 || p.rowBase%32 || p.first ||
+            !plan.valid() || count!=p.stream().packets() || streamState(plan).load()<0)
             return 1;
-        const unsigned limit=1+p.rowBase/height;
         auto c=readCosts();
-        const unsigned measured=bandRate.load();
-        if (measured) c.gpu=measured;
+        if (const auto measured=bandRate.load()) c.gpu=measured;
         if (!c.gpu || !c.packet) return limit;
-        // Only the first remote wave can hide behind the prefix. Further
-        // waves pay the observed round trip including pack, store and fence.
+        // Only the first wave overlaps the GPU prefix. Column groups
+        // and long inner products each have their own measured round trip.
+        const unsigned waves=plan.waves()/limit;
+        const double first=c.packet*plan.at(0).slots();
         const double service=c.packet*(count+occupancy.load()/1000.);
-        const double overhead=std::max(double(bandOverhead.load()),
-            double(count)*conversionUs.load()+fenceUs.load());
+        const double overhead=std::max(double(waves)*bandOverhead.load(),
+            double(count)*conversionUs.load()+double(waves)*fenceUs.load());
         unsigned result=1;
         double best=0;
         for (unsigned b=1;b<=limit;b++) {
             Product local=p;
             local.rows=p.rowBase-(b-1)*height+group;
             const double prefix=c.duration(local,p.columns);
-            const double elapsed=std::max(prefix,service)+overhead+(b-1)*(service+overhead);
+            const double elapsed=std::max(prefix,first)-first+b*(service+overhead);
             if (b==1 || elapsed<best*0.96) {result=b;best=elapsed;}
         }
         return result;
     }
-    void extendRows(Product &p,unsigned count) const {
+    void extendRows(Product &p,unsigned count) {
         const unsigned b=rowBands(p,count);
         if (b==1) return;
         const unsigned rewind=(b-1)*height;
@@ -308,7 +314,7 @@ struct Balance {
     }
     void observeBands(const Product &p,bool audit,unsigned slots,uint64_t gpuUs,
                       uint64_t service,uint64_t elapsed) {
-        if (!gpuUs || !service || !slots || !elapsed || p.bands<2) return;
+        if (!gpuUs || !service || !slots || !elapsed || !p.streaming()) return;
         Product local=p;
         local.rows=audit ? p.rowBase+p.bands*height : p.gpuRows();
         const unsigned parts=chunks(p);
@@ -321,28 +327,40 @@ struct Balance {
         // completed packets still measure the current DSP service rate.
         sample(local,p.columns,gpuUs,service*parts/(slots*p.bands),local.rows<height);
         if (audit) return;
-        const auto perBand=service/p.bands;
-        const auto critical=std::max(gpuUs,perBand)+(p.bands-1)*perBand;
-        const auto residual=elapsed>critical ? (elapsed-critical)/p.bands : 0;
+        const auto plan=p.stream();
+        const auto first=service*plan.at(0).slots()/plan.packets();
+        const auto critical=std::max(gpuUs,first)+service-first;
+        const auto residual=elapsed>critical ? (elapsed-critical)/plan.waves() : 0;
         const auto prior=bandOverhead.load();
         bandOverhead=unsigned(std::min<uint64_t>(1000000,prior ? (3*prior+residual)/4 : residual));
     }
-    unsigned partition(Product &p) {
+    unsigned partition(Product &p,bool serialGrid=false) {
         unsigned k=chunks(p);
         auto costs=readCosts();
         if (p.halfOutput) {
             // Dense half outputs support either a whole grid or a row
             // suffix. Do not price a column split that cannot be encoded.
             const unsigned count=k*((p.columns+tile-1)/tile);
-            if (count>4 || p.first) return 0;
-            if (mode()==Mode::Parallel && costs.gpu && costs.packet) {
+            const bool parallel=mode()==Mode::Parallel;
+            if (p.first || !count) return 0;
+            if (count>ELDEN_QSLOTS && (!parallel || !serialGrid || p.rows!=height ||
+                !p.stream().valid() || streamState(p.stream()).load()<0)) return 0;
+            if (parallel && serialGrid) extendRows(p,count);
+            if (parallel && costs.gpu && costs.packet) {
                 Product full=p,local=p;
-                full.rows+=p.rowBase;
+                full.rows=p.rowBase+p.rows*p.bands;
                 local.rows=p.gpuRows();
-                double prefix=costs.duration(local,p.rowBase ? p.columns : group);
-                if (!p.rowBase) prefix=std::max(prefix,double(witnessUs.load()));
-                double remote=(count+occupancy.load()/1000.)*costs.packet;
-                double total=std::max(prefix,remote)+count*double(conversionUs.load())+fenceUs.load();
+                const auto plan=p.stream();
+                if (p.streaming()) {
+                    if (const auto rate=bandRate.load()) costs.gpu=rate;
+                }
+                double prefix=costs.duration(local,p.splitRows() ? p.columns : group);
+                if (!p.splitRows()) prefix=std::max(prefix,double(witnessUs.load()));
+                const double first=plan.at(0).slots()*costs.packet;
+                const double remote=(plan.packets()+occupancy.load()/1000.)*costs.packet;
+                const double overhead=std::max(plan.packets()*double(conversionUs.load())+plan.waves()*double(fenceUs.load()),
+                    p.streaming() ? double(plan.waves())*bandOverhead.load() : 0.);
+                const double total=std::max(prefix,first)-first+remote+overhead;
                 if (total>=costs.duration(full,p.columns)*0.98 && skipped.fetch_add(1)%32!=31) return 0;
             }
             return count;

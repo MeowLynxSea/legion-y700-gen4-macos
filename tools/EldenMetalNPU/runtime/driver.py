@@ -48,8 +48,15 @@ def stage(root, out, isolated=True, reference=False, trial=False):
         subprocess.run(["git", "apply", "--no-index", "--whitespace=error", HERE / name],
                        cwd=metal, check=True, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(out)})
     if trial:
-        for path in ["runtime/SharedArena.h", "runtime/NativeGrid.h", "runtime/Graph.h", "runtime/Layers.inc", "runtime/Wave.h", "runtime/Hybrid.inc", "runtime/Transport.h", "runtime/BatchGPU.inc", "runtime/BatchQueue.inc", "runtime/BandQueue.inc", "runtime/Planes.h", "runtime/Queue.inc", "runtime/Vector.inc", "runtime/VectorGPU.inc", "runtime/VectorQueue.inc", "runtime/PanelGPU.inc",
-                     "runtime/Dma.h", "runtime/Unified.h", "native/ProbeABI.h"]:
+        for path in (
+            "native/ProbeABI.h", "runtime/BandQueue.inc", "runtime/BatchGPU.inc",
+            "runtime/BatchQueue.inc", "runtime/Dma.h", "runtime/Graph.h",
+            "runtime/Hybrid.inc", "runtime/Layers.inc", "runtime/NativeGrid.h",
+            "runtime/PanelGPU.inc", "runtime/Planes.h", "runtime/Queue.inc",
+            "runtime/SharedArena.h", "runtime/Stream.h", "runtime/Transport.h",
+            "runtime/Unified.h", "runtime/Vector.inc", "runtime/VectorGPU.inc",
+            "runtime/VectorQueue.inc", "runtime/Wave.h",
+        ):
             dest = driver / "elden" / path
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(HERE.parent / path, dest)

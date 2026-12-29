@@ -98,7 +98,7 @@ bool executeRing(const Segment &s,adreno::Device *gpu,adreno::Queue *queue,Reuse
     const int state=p.qualification->load();
     unsigned n=s.packets;
     if (!n || n>ELDEN_QSLOTS || state<0 || !dma.queued || disabled) return false;
-    if (p.bands>1) {
+    if (p.streaming()) {
         reuse={};
         return executeBands(s,gpu,queue,submit,dma);
     }

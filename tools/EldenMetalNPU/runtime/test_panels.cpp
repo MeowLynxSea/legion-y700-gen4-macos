@@ -468,8 +468,8 @@ static void checkGraph() {
     ComputeGraph graph(parts);
     assert(!graph.hasWork(1) && graph.hasWork(9));
     assert(graph.entries[9].gpu.size()==9 && graph.entries[9].gpu.back()==27);
-    graph.entries[27].sent=true;
-    assert(graph.sent(27) && !graph.sent(25));
+    assert(graph.submitted(9)==9 && !graph.hasWork(9) && !graph.submitted(9));
+    assert(graph.sent(27) && graph.sent(25) && !graph.sent(9));
     nodes[7].graph.regions.pop_back();
     assert(ComputeGraph(parts).entries[1].gpu.size()==10); // across a dependent chain
     nodes[4].signals.push_back(0);
@@ -495,10 +495,10 @@ static void checkGraph() {
     }
     ComputeGraph priced(parts);
     assert((priced.entries[1].gpu==std::vector<size_t>{3,5}));
-    assert(!priced.hasWork(3) && !priced.hasWork(5) && !priced.entries[7].assigned);
+    assert(!priced.hasWork(3) && !priced.hasWork(5) && priced.entries[7].owner==SIZE_MAX);
     assert(!priced.sent(3)); // original nodes are kept until actual dispatch
     nodes[3].graph.add({bytes+8,8},false);
-    assert(!ComputeGraph(parts).entries[3].assigned);
+    assert(ComputeGraph(parts).entries[3].owner==SIZE_MAX);
     nodes[3].graph.regions.resize(2);
     nodes[3].packets=0;
     assert(ComputeGraph(parts).entries[1].gpu.size()==1);
@@ -518,9 +518,154 @@ static void checkGraph() {
     cost.sample(job,group,2000,100);
     assert(cost.readCosts().gpu==1600 && cost.witnessUs==2000);
     assert(!cost.partition(job));
+    // A compact GPU chain can travel together, past a consumer
+    // of the root. A join that also needs that consumer stays put.
+    {
+        Node chain[8];
+        std::vector<Part> p;
+        for (size_t j=0;j<8;j++) {
+            p.push_back({chain+j,0});
+            if (!j) continue;
+            auto &g=chain[j].graph;
+            g.direct=g.linked=j>1;
+            assert(g.add({bytes+16*j,16},true));
+        }
+        chain[1].packets=4;
+        assert(chain[2].graph.add({bytes+20,4},false));
+        assert(chain[4].graph.add({bytes+56,8},false));
+        assert(chain[5].graph.add({bytes+64,16},false));
+        assert(chain[5].graph.add({bytes+51,3},true));
+        assert(chain[6].graph.add({bytes+40,4},false));
+        assert(chain[6].graph.add({bytes+80,16},false));
+        assert(chain[7].graph.add({bytes+101,8},false));
+        ComputeGraph g(p);
+        assert((g.entries[1].gpu==std::vector<size_t>{3,4,5}));
+        assert(!g.sent(3) && !g.sent(4) && !g.sent(5)); // no successful submit
+        assert(g.submitted(1)==3 && !g.submitted(1));
+        assert(!g.sent(1) && !g.sent(2) && !g.sent(6) && !g.sent(7));
+        chain[3].waits.push_back(1);
+        assert(!ComputeGraph(p).hasWork(1));
+        chain[3].waits.clear();
+        chain[4].call=true;
+        assert((ComputeGraph(p).entries[1].gpu==std::vector<size_t>{3}));
+        chain[4].call=false;
+        chain[3].graph.linked=false;
+        assert(!ComputeGraph(p).hasWork(1));
+        chain[3].graph.linked=true;
+        p.resize(4);
+        assert(!ComputeGraph(p).hasWork(1)); // retain recording completion
+    }
+    // Compare arbitrary overlapping subranges against serial order. Try
+    // every combination of successful and declined roots. A late failure
+    // puts the replay *after* its companions, the stricter ordering test.
+    unsigned rng=7;
+    auto random=[&] {rng=rng*1664525u+1013904223u;return rng>>16;};
+    for (unsigned round=0;round<256;round++) {
+        Node trial[18];
+        std::vector<Part> p;
+        for (unsigned i=0;i<12;i++) {
+            const bool root=i%4==0;
+            if (root) p.push_back({trial+p.size(),0}); // matrix setup
+            Node &n=trial[p.size()];
+            p.push_back({&n,0});
+            n.graph.direct=!root;
+            n.graph.linked=i>0;
+            n.packets=root ? 2 : 0;
+            if (root) {n.graph.gpuUs=1; n.graph.slackUs=random()%3;}
+            assert(n.graph.add({bytes+random()%64,1+random()%8},true));
+            assert(n.graph.add({bytes+random()%64,1+random()%8},false));
+        }
+        const ComputeGraph plan(p);
+        for (unsigned mask=0;mask<8;mask++) {
+            ComputeGraph run=plan;
+            unsigned order[18]{},position=0,root=0;
+            for (size_t j=0;j<p.size();j++) {
+                if (p[j].segment->graph.regions.empty()) continue;
+                bool accept=p[j].segment->packets && (mask & (1u<<root++));
+                if (run.sent(j)) continue;
+                if (accept && run.hasWork(j)) {
+                    for (size_t k:run.entries[j].gpu) {
+                        assert(!order[k] && !run.hasWork(k));
+                        order[k]=++position;
+                    }
+                    assert(run.submitted(j)==run.entries[j].gpu.size());
+                }
+                assert(!order[j]);
+                order[j]=++position;
+            }
+            assert(position==12);
+            for (size_t j=0;j<p.size();j++) for (size_t k=0;k<j;k++)
+                if (p[j].segment->graph.depends(p[k].segment->graph)) assert(order[k]<order[j]);
+        }
+    }
     GraphNode bad;
     assert(!bad.add({nullptr,20},true) && !bad.add({bytes,0},false));
     puts("PASS graph edges, nonadjacent moves, barriers and recordings");
+}
+
+static void checkStreams() {
+    for (unsigned bands:{1u,2u,5u,17u,32u}) for (unsigned m:{96u,992u,1024u,1088u,4096u,5216u,12288u})
+        for (unsigned k:{32u,768u,1024u,1056u,2752u,4096u,4224u,13120u}) {
+            const StreamPlan plan{bands,m,k};
+            if (!plan.valid()) {
+                assert(plan.packets()>StreamPlan::maxPackets);
+                continue;
+            }
+            std::vector<unsigned> visited(plan.packets());
+            Wave prev{};
+            for (unsigned i=0;i<plan.waves();i++) {
+                Wave w=plan.at(i);
+                assert(w.slots() && w.slots()<=ELDEN_QSLOTS && !(w.reuseInput && w.reuseWeights));
+                assert(w.row<height*bands && w.row%height==0);
+                if (w.inner) assert(!prev.final && prev.column==w.column && prev.row==w.row &&
+                                    prev.inner+prev.parts*tile==w.inner);
+                for (unsigned j=0;j<w.slots();j++) {
+                    const auto config=PanelLimits::make(w,j,m,k,false);
+                    const auto col=w.first(j)/tile,part=w.offset(j)/tile;
+                    assert(config.first<m && config.offset<k && config.row==w.row);
+                    assert(config.kt*32==std::min(tile,k-config.offset));
+                    assert(config.nt==ceilDiv(std::min(tile,m-config.first),32));
+                    assert(config.partial==(w.inner+w.parts*tile<k));
+                    assert(config.gpu==(w.row ? 0 : group));
+                    assert(w.reuseInput==!config.xt);
+                    if (w.reuseInput || w.reuseWeights) {
+                        assert(j<prev.slots() && w.offset(j)==prev.offset(j));
+                        assert(w.reuseWeights ? w.first(j)==prev.first(j) : w.row==prev.row);
+                    }
+                    assert(!visited.at((w.row/height*plan.panels()+col)*plan.parts()+part)++);
+                }
+                prev=w;
+            }
+            assert(prev.final && std::count(visited.begin(),visited.end(),1u)==long(plan.packets()));
+        }
+    auto admit=[](unsigned n,unsigned m,unsigned k,bool serial) {
+        const uint64_t nx=2ull*n*k,nw=2ull*m*k,ny=2ull*m*n;
+        uint32_t bytes=uint32_t(ny);
+        uint32_t d[]={m,n,k,1,2*k,2*k,2*m,2*m,0,0,bytes,bytes,0x3f800000,0,1,0,0,bytes,bytes,1,1,0,0,1,k};
+        if (ny>UINT32_MAX || nw>UINT32_MAX || nx>UINT32_MAX) {
+            Product p{};NativeGrid grid;
+            return arrayProduct(d,{},{},{},ceilDiv(m,group),ceilDiv(n,32),grid,p);
+        }
+        std::vector<uint8_t> x(nx),w(nw),y(ny);
+        NativeGrid grid;
+        Product p{};
+        if (!arrayProduct(d,{w.data(),nw},{x.data(),nx},{y.data(),ny},ceilDiv(m,group),ceilDiv(n,32),grid,p)) return false;
+        Balance policy;
+        if (!policy.partition(p,serial)) return false;
+        assert(grid.axis==1 && p.splitRows() && p.stream().valid() && p.gpuRows()<n);
+        assert(p.rowBase+height*p.bands==n && p.x==x.data()+p.rowBase*k*2ull && p.y==y.data()+p.rowBase*m*2ull);
+        return true;
+    };
+    // A matrix can exceed the service budget: keep its leading rows
+    // on GPU instead of rejecting the whole operation.
+    Product tall{};
+    tall.halfOutput=true;tall.rows=height;tall.rowBase=height*1024;
+    tall.columns=5120;tall.depth=1056;
+    assert(Balance{}.rowBands(tall,10)==StreamPlan::maxPackets/10);
+    assert(admit(512,576,4704,true) && admit(1696,4704,1120,true) && admit(3680,576,640,true));
+    assert(!admit(512,576,4704,false) && !admit(513,576,4704,true) && !admit(512,1027,4704,true));
+    assert(!admit(65536,65536,32,true) && !admit(UINT32_MAX,128,UINT32_MAX-31,true));
+    puts("PASS bounded streams, logical coverage, physical slot reuse, depth carry, descriptor overflow");
 }
 
 int main() {
@@ -529,6 +674,7 @@ int main() {
     checkGraph();
     checkArrayProduct();
     checkArrayRows();
+    checkStreams();
     checkPlanes();
     checkVector();
     timing();

@@ -45,5 +45,9 @@ int main() {
     // complete four-band run. Every scalar is compared on every feed.
     if (int rc=run(1664,1152,1280)) return rc;
     if (int rc=run(2048,1184,1088)) return rc;
-    return run(1109,1152,1280);
+    if (int rc=run(1109,1152,1280)) return rc;
+    // Independently exercise row, column and inner-dimension streaming.
+    if (int rc=run(2624,672,640)) return rc;
+    if (int rc=run(1024,4416,1056)) return rc;
+    return run(1024,704,4128);
 }

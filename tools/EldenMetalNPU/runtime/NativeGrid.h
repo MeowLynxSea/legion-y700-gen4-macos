@@ -56,9 +56,17 @@ inline bool arrayProduct(const uint32_t (&d)[25],Span w,Span x,Span y,
                          unsigned gx,unsigned gy,NativeGrid &grid,Product &p,PrivateInput input={},
                          PrivateInput weight={}) {
     const unsigned m=d[0],n=d[1],k=d[2];
-    if (m<=group || m>4*tile || !n || n>4*height || !k || k>4*tile || k%32 ||
-        uint64_t(n)*m*k<(1ull<<25) || ((m+tile-1)/tile)*((k+tile-1)/tile)>4 ||
+    // Byte strides and descriptor extents are uint32_t. Check them
+    // before multiplication, rounding the dispatch, or narrowing.
+    if (m<=group || !n || !k || k%32 || uint64_t(m)*n>UINT32_MAX/2 ||
+        uint64_t(k)*n>UINT32_MAX/2 || uint64_t(k)*m>UINT32_MAX/2 ||
+        uint64_t(n)*m*k<(1ull<<25) ||
         gx!=(m+group-1)/group || (gy!=(n+31)/32 && gy!=(n+63)/64)) return false;
+    const StreamPlan stream{1,m,k};
+    const bool wide=uint64_t(stream.parts())*stream.panels()>ELDEN_QSLOTS;
+    // The service budget bounds the suffix, not the original row count.
+    // At least one complete row band must fit for a column/depth stream.
+    if (wide && (n<height || !stream.valid())) return false;
     const unsigned bytes=n*m*2;
     const uint32_t expected[]={m,n,k,1,2*k,2*k,2*m,2*m,0,0,bytes,bytes,
         0x3f800000,0,1,0,0,bytes,bytes,1,1,0,0,1,k};
@@ -84,7 +92,7 @@ inline bool arrayProduct(const uint32_t (&d)[25],Span w,Span x,Span y,
     if (n>height && n%stride) return false;
     const unsigned base=n>height ? n-height : 0;
     if (base && (base+group>=n || uint64_t(n-base-group)*m*k<(1ull<<25))) return false;
-    grid=base ? NativeGrid{1,stride,true} : NativeGrid{0,group,true};
+    grid=(base || wide) ? NativeGrid{1,stride,true} : NativeGrid{0,group,true};
     p={n-base,m,k,0,group,Format::Half,2,2*k,static_cast<uint8_t *>(w.base),
         x.base ? static_cast<uint8_t *>(x.base)+2ull*base*k : nullptr,
         static_cast<uint8_t *>(y.base)+2ull*base*m,nullptr,true,base};

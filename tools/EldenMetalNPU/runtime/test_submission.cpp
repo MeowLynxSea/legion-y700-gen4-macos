@@ -47,6 +47,7 @@ namespace compute {
 uint64_t micros(uint64_t v) {return v;}
 struct Segment {
     Product product{};
+    bool stream=true;
     Planes planes{};
     PlaneCosts *planeCosts=nullptr;
     Balance *balance=nullptr;
@@ -62,6 +63,31 @@ struct Segment {
 }
 #include "Queue.inc"
 
+namespace elden::compute {
+static bool live=false;
+static unsigned stepCount=0;
+VkCommandBuffer streamStep(const Segment &s,adreno::Device *,Wave previous,Wave next,bool audit) {
+    assert(!live && (previous.slots() || next.slots()));
+    live=true;
+    if (!previous.slots()) stepCount=0;
+    const auto plan=s.product.stream();
+    auto matches=[](Wave actual,Wave expected) {
+        return actual.row==expected.row && actual.column==expected.column &&
+            actual.inner==expected.inner && actual.parts==expected.parts &&
+            actual.panels==expected.panels && actual.final==expected.final &&
+            actual.reuseWeights==expected.reuseWeights && actual.reuseInput==expected.reuseInput;
+    };
+    assert(matches(previous,stepCount ? plan.at(stepCount-1) : Wave{}));
+    assert(matches(next,stepCount<plan.waves() ? plan.at(stepCount) : Wave{}));
+    ++stepCount;
+    if (!previous.slots()) return s.prepares[0];
+    return audit ? s.checks[0] : s.stores[0];
+}
+void releaseStep(const Segment &,adreno::Device *,VkCommandBuffer,bool complete) {
+    assert(live && complete);
+    live=false;
+}
+}
 using namespace elden::compute;
 int main() {
     assert(setenv("ELDEN_COMPUTE_PROFILE","parallel",1)==0);
@@ -139,7 +165,7 @@ int main() {
         Balance costs;
         dense.balance=&costs;
         dense.stamps.contents=ticks;
-        std::vector<float> rows(16*(8+height*4));
+        std::vector<float> rows(4*(8+height*4));
         dense.conversion.contents=rows.data();
         std::vector<uint8_t> x(2*height*4*1280),y(x.size());
         for (unsigned bands=2;bands<=4;bands++) {
@@ -151,7 +177,7 @@ int main() {
             assert(p.bands==bands && p.rowBase==0 && p.gpuRows()==group &&
                    p.prefixGroupsInput()==group && p.x==x.data() && p.y==y.data());
             dense.product=p;
-            const unsigned head=8*4*bands;
+            const unsigned head=8*4;
             std::fill(rows.begin(),rows.end(),0);
             for (unsigned j=head;j<rows.size();j+=4) rows[j]=1;
             for (unsigned audit:{1u,0u}) {
@@ -159,20 +185,16 @@ int main() {
                     costs.bandsQualified=audit ? 0 : 1;
                     disabled=false;submissions=0;q.waits.clear();
                     auto issue=[&](const VkCommandBuffer *v,unsigned count,bool overlap) -> uint64_t {
-                        assert(!overlap && !dma.pending);
                         const unsigned step=submissions++;
-                        if (!step) assert(count==1 && v[0]==dense.prepares[0]);
-                        else if (step==1) assert(count==1 && v[0]==(audit ? dense.commands : dense.prefix));
-                        else {
-                            assert(v[0]==(audit ? dense.checks : dense.stores)[step-2]);
-                            if (step<bands+1) assert(count==2 && v[1]==dense.prepares[step-1]);
-                            else assert(count==1);
-                        }
+                        assert(overlap==(!audit && step==1) && count==1 && !dma.pending);
+                        if (!step) assert(v[0]==dense.prepares[0]);
+                        else if (step==1) assert(v[0]==(audit ? dense.commands : dense.prefix));
+                        else assert(v[0]==(audit ? dense.checks : dense.stores)[0]);
                         return submissions==failure ? 0 : submissions;
                     };
                     const uint64_t prior=dma.serial;
                     assert(executeRing(dense,&gpu,&q,reuse,0,issue,companions)==!failure);
-                    assert(!dma.pending && !reuse.previous);
+                    assert(!live && !dma.pending && !reuse.previous);
                     if (failure) {
                         assert(disabled && submissions==failure);
                         if (failure>1) assert(q.waits.back()==failure-1);
@@ -198,12 +220,39 @@ int main() {
             }
             // A damaged last column panel must invalidate the entire
             // product. Neither the earlier bands nor the slot may escape.
-            rows[head+(4*bands-1)*height*4+3]=1;
+            rows[head+2*height*4+3]=1;
             disabled=false;
             assert(!executeRing(dense,&gpu,&q,reuse,0,ok,companions));
             assert(costs.bandsQualified<0 && !dma.pending);
             costs.bandsQualified=0;
         }
+        // More than four columns, a partial column wave, a multi-wave
+        // reduction and a long row suffix all use the same status page.
+        std::fill(rows.begin(),rows.end(),0);
+        for (unsigned j=32;j<rows.size();j+=4) rows[j]=1;
+        const Product original=dense.product;
+        for (const StreamPlan plan:{StreamPlan{6,4608,1056},StreamPlan{1,1152,4128},
+                                    StreamPlan{3,2176,9248},StreamPlan{16,672,672}}) {
+            dense.product.columns=plan.columns;
+            dense.product.depth=plan.depth;
+            dense.product.bands=plan.bands;
+            dense.packets=plan.at(0).slots();
+            auto &qualified=costs.streamState(plan);
+            qualified=0;
+            disabled=false;
+            for (unsigned i=0;i<2;i++) {
+                submissions=0;
+                const uint64_t prior=dma.serial;
+                auto issue=[&](const VkCommandBuffer *,unsigned n,bool overlap)->uint64_t{
+                    assert(n==1 && overlap==(i==1 && submissions==1));
+                    return ++submissions;
+                };
+                assert(executeRing(dense,&gpu,&q,reuse,0,issue,companions));
+                assert(!live && qualified==1 && dma.serial==prior+plan.packets());
+                assert(stepCount==plan.waves()+1 && submissions==stepCount+1);
+            }
+        }
+        dense.product=original;
         Product small=dense.product;
         small.rowBase=3*height;
         small.bands=1;

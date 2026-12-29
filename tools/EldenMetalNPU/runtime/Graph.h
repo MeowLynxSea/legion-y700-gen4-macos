@@ -31,7 +31,9 @@ struct AccessRegion {
 };
 struct GraphNode {
     std::vector<AccessRegion> regions;
-    bool linked=false;
+    // A direct GPU dispatch uses the command buffer in which the encoder
+    // already bound its pipeline. A split has a separate setup segment.
+    bool linked=false,direct=false;
     // A measured projection may run entirely on the GPU
     // only if it fits behind an independent DSP wave. Charging the
     // full dispatch avoids treating a small verification grid as free.
@@ -65,7 +67,8 @@ struct GraphNode {
 struct ComputeGraph {
     struct Entry {
         std::vector<size_t> gpu;
-        bool sent=false,assigned=false;
+        size_t owner=SIZE_MAX;
+        bool sent=false;
         double remaining=0;
     };
     std::vector<Entry> entries;
@@ -74,44 +77,70 @@ struct ComputeGraph {
         for (const auto &part:parts) if (part.segment->packets) {active=true; break;}
         if (!active || mode()!=Mode::Parallel) return;
         entries.resize(parts.size());
-        size_t first=0,prior=0;
-        bool open=false;
         auto clean=[](const auto *s) {
             return s->commands && !s->call && s->waits.empty() && s->signals.empty() &&
                    !s->comparison.state && !s->batchReady;
         };
+        std::vector<size_t> lane;
         for (size_t j=0;j<parts.size();++j) {
             const auto *s=parts[j].segment;
-            if (s->graph.regions.empty()) continue;
-            if (!clean(s)) {open=false;continue;}
-            if (!open || !s->graph.linked || j!=prior+2 ||
-                parts[prior].recording!=parts[j].recording || !clean(parts[j-1].segment)) {
-                first=j;
-                open=true;
+            // Recording::close appends the end timestamp to the final
+            // buffer. Never detach it from the work's completion path.
+            if (!clean(s) || j+1==parts.size() || parts[j+1].recording!=parts[j].recording) {
+                lane.clear();
+                continue;
             }
-            prior=j;
+            if (s->graph.regions.empty()) {
+                if (s->packets) lane.clear();
+                continue;
+            }
+            if (!lane.empty()) {
+                const size_t prev=lane.back();
+                const bool adjacent=s->graph.direct ? j==prev+1 && !s->packets :
+                    j==prev+2 && parts[j-1].recording==parts[j].recording;
+                if (!s->graph.linked || !adjacent || parts[prev].recording!=parts[j].recording)
+                    lane.clear();
+            }
             entries[j].remaining=s->graph.slackUs;
-            if (j==first || (s->packets && !s->graph.gpuUs)) continue;
-            // Walk the region back to the last true read/write edge.
-            // Never cross an unexamined node on very large graphs.
-            size_t best=j;
-            for (size_t k=j;k>first && j-k<8192;) {
-                k-=2;
+            const size_t prior=lane.size();
+            lane.push_back(j);
+            if (!prior || (s->packets && !s->graph.gpuUs)) continue;
+
+            // A predecessor assigned to a different prefix may still run
+            // in place if that prefix fails. Only its own submission can
+            // take a dependent chain along, in original order. Keep any
+            // nearer legal placement if the chain cannot move as a unit.
+            size_t best=j,required=SIZE_MAX;
+            for (size_t n=prior;n && prior-n<4096;) {
+                const size_t k=lane[--n];
                 const auto *older=parts[k].segment;
-                if (s->graph.depends(older->graph)) break;
-                if (older->packets && !entries[k].assigned &&
-                    (!s->packets || s->graph.gpuUs<=entries[k].remaining)) best=k;
+                const auto &e=entries[k];
+                if (s->graph.depends(older->graph)) {
+                    if (e.owner==SIZE_MAX || (required!=SIZE_MAX && required!=e.owner)) break;
+                    required=e.owner;
+                } else if (older->packets && e.owner==SIZE_MAX &&
+                           (required==SIZE_MAX || required==k) &&
+                           (!s->packets || s->graph.gpuUs<=e.remaining)) best=k;
+                if (k==required) break;
             }
             if (best!=j) {
                 entries[best].gpu.push_back(j);
-                entries[j].assigned=true;
-                // Unpriced ordinary work can overlap as before, but
-                // consumes any remaining room for a whole projection.
+                entries[j].owner=best;
+                // An unpriced GPU kernel consumes the remaining headroom.
                 entries[best].remaining=s->packets ? entries[best].remaining-s->graph.gpuUs : 0;
             }
         }
     }
     bool sent(size_t p) const {return !entries.empty() && entries[p].sent;}
-    bool hasWork(size_t p) const {return !entries.empty() && !entries[p].gpu.empty();}
+    bool hasWork(size_t p) const {
+        return !entries.empty() && !entries[p].gpu.empty() && !sent(entries[p].gpu.front());
+    }
+    // Called only after a successful queue submission. If the DSP check
+    // later fails, replay the root alone and never duplicate these writes.
+    unsigned submitted(size_t p) {
+        if (!hasWork(p)) return 0;
+        for (size_t j:entries[p].gpu) entries[j].sent=true;
+        return unsigned(entries[p].gpu.size());
+    }
 };
 } // namespace elden::compute
