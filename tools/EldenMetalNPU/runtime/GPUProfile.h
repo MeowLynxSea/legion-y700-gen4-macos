@@ -4,6 +4,7 @@
 #error "This probe is restricted to isolated GPU-only diagnostics"
 #endif
 #include "IR3Stats.h"
+#include "ComputeContract.h"
 #include <atomic>
 #include <cstdlib>
 #include <vector>
@@ -30,6 +31,8 @@ struct GPUProfile {
     };
     std::vector<Sample> samples;
     unsigned seen=0,skipped=0,redirected=0;
+    static constexpr unsigned operations=unsigned(native::Op::Spatial)+1;
+    unsigned nativeSeen[operations]{},nativeProbe[operations]{},nativeUsed[operations]{};
     static bool selected(unsigned rate) {
         // Hash the global ordinal so a regular model cadence cannot phase
         // lock to a fixed sampling stride. Include all grids at rate=1.
@@ -96,6 +99,12 @@ struct GPUProfile {
             }
             std::fprintf(stderr,"GPUCB %llu seen=%u sampled=%zu skipped=%u redirected=%u ok=%u\n",
                          rec,seen,samples.size(),skipped,redirected,unsigned(ok));
+        }
+        for (unsigned op=1;op<operations;op++) if (nativeSeen[op]) {
+            std::fprintf(stderr,"NATIVEJOB op=%u recognized=%u probes=%u used=%u fallback=%u ok=%u\n",op,
+                         nativeSeen[op],nativeProbe[op],nativeUsed[op],
+                         nativeSeen[op]-nativeProbe[op]-nativeUsed[op],unsigned(ok));
+            nativeSeen[op]=nativeProbe[op]=nativeUsed[op]=0;
         }
         samples.clear();seen=skipped=redirected=0;
     }

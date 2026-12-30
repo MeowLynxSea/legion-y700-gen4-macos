@@ -13,7 +13,7 @@ xcrun clang++ "${flags[@]}" -dynamiclib -fobjc-arc TrialDevice.mm -o ../build/se
 xcrun clang++ "${flags[@]}" -fobjc-arc GridProbe.mm -o ../build/gridprobe -framework Metal -framework Foundation
 xcrun clang++ "${flags[@]}" -fobjc-arc GraphProbe.mm -o ../build/graphprobe -framework Metal -framework Foundation
 xcrun clang++ "${flags[@]}" -fobjc-arc ArrayProbe.mm -o ../build/arrayprobe -framework MetalPerformanceShadersGraph -framework MetalPerformanceShaders -framework Metal -framework Foundation
-xcrun clang++ -arch arm64 -mmacosx-version-min=15.0 -std=c++17 -O3 -Wall -Wextra -Werror -fobjc-arc -dynamiclib StageModel.mm -o ../build/stage.dylib -framework CoreML -framework Foundation
+xcrun clang++ -arch arm64 -mmacosx-version-min=15.0 -std=c++17 -O3 -Wall -Wextra -Werror -fobjc-arc -dynamiclib StageModel.mm -o ../build/stage.dylib -framework CoreML -framework Foundation -framework Metal
 xcrun clang++ "${flags[@]}" -fobjc-arc SimdProbe.mm -o ../build/simdprobe -framework Metal -framework Foundation
 xcrun clang++ "${flags[@]}" -fobjc-arc PlaneProbe.mm -o ../build/planeprobe -framework Metal -framework Foundation
 xcrun clang++ "${flags[@]}" -fobjc-arc ConvProbe.mm -o ../build/convprobe -framework Metal -framework Foundation

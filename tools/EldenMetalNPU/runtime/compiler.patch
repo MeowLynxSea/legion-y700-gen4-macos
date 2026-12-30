@@ -225,7 +225,22 @@
      if (best.failed) throw Refusal("The GPU's compiler does not take this function");
 --- a/compiler/compiler.cpp
 +++ b/compiler/compiler.cpp
-@@ -99,13 +99,18 @@
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include "compiler.h"
+ #include "machine_code.h"
++#include "AirCompute.inc"
+
+ #include <llvm/Analysis/AliasAnalysis.h>
+ #include <llvm/Analysis/AssumptionCache.h>
+@@ -96,16 +97,25 @@
+         return "Textures of video or BGR10_XR are supported only in fragment functions and kernels";
+     if (entry.patchVertices != key.tessellation.vertices) return "The function is not made for the pipeline's patches";
+
++    elden::native::Contract native;
++    if (key.stage == shader::Stage::Compute && libraries.empty() && !key.takesCommands && !key.codedTextures)
++        native = elden::native::recognize(entry);
++
      struct Reply {
          std::vector<uint8_t> bytes;
          unsigned privateAccesses;
@@ -247,7 +262,7 @@
          if (vertices) {
              shader::CompileKey drawn = dispatched;
              drawn.takesCommands = 1;                   // each of its draws is a command
-@@ -117,6 +122,19 @@
+@@ -117,6 +127,19 @@
          return reply;
      };
      Reply reply = translate();
@@ -267,3 +282,15 @@
      if (reply.privateAccesses && indexesVariables(*module)) {
          for (auto &function : *module)
              if (!function.isDeclaration()) unrollLoops(function);
+@@ -135,6 +158,11 @@
+         stage.codeBytes[1] = taken.codeBytes[0];
+         memcpy(reply.bytes.data(), &stage, sizeof stage);
+     }
++    if (native.op != elden::native::Op::None) {
++        size_t start = reply.bytes.size();
++        reply.bytes.resize(start + sizeof native);
++        memcpy(reply.bytes.data() + start, &native, sizeof native);
++    }
+     return std::move(reply.bytes);
+ } catch (const std::exception &e) {
+     return std::string(e.what());

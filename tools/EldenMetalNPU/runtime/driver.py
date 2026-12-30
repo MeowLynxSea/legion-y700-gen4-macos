@@ -1,14 +1,13 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build a class-prefixed test driver or an offline TurnipMetal candidate. No installation."""
 import argparse
 import hashlib
 import importlib.util
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PIN = "20f51840c8c2849e208c6e60def9065c5ec51d14"
@@ -56,6 +55,8 @@ def stage(root, out, isolated=True, reference=False, trial=False, profile_gpu=Fa
             "runtime/SharedArena.h", "runtime/Stream.h", "runtime/Transport.h",
             "runtime/Unified.h", "runtime/Vector.inc", "runtime/VectorGPU.inc",
             "runtime/VectorQueue.inc", "runtime/Wave.h",
+            "runtime/AdrenoKernels.h", "runtime/AdrenoCompute.h", "runtime/ComputeContract.h",
+            "runtime/NativeDispatch.inc",
         )
         if profile_gpu:
             files += ("runtime/IR3Stats.h", "runtime/GPUProfile.h")

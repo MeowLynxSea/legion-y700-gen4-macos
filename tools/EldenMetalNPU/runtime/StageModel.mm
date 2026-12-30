@@ -90,6 +90,8 @@ static id<MLFeatureProvider> extended(NSURL *url,MLModel *model,id<MLFeatureProv
 }
 } // namespace
 
+#include "StageGPU.inc"
+
 @interface EldenStageEntry : NSObject
 @property(nonatomic,strong) MLModel *model;
 @property(nonatomic) NSUInteger cost;
@@ -271,6 +273,7 @@ static id<MLFeatureProvider> extended(NSURL *url,MLModel *model,id<MLFeatureProv
     NSURL *_url,*_next;
     NSUInteger _cost,_nextBytes;
     MLModelDescription *_interface;
+    NSDictionary *_native;
 }
 - (instancetype)initWithModelDescription:(MLModelDescription *)description
                     parameterDictionary:(NSDictionary<NSString *, id> *)parameters
@@ -287,6 +290,29 @@ static id<MLFeatureProvider> extended(NSURL *url,MLModel *model,id<MLFeatureProv
     if ([weight isKindOfClass:NSNumber.class] && weight.longLongValue>0) _cost=weight.unsignedIntegerValue;
     if ([next isKindOfClass:NSNumber.class] && next.longLongValue>0) _nextBytes=next.unsignedIntegerValue;
     _interface=description;
+    NSString *contract=parameters[@"adrenoOps"];
+    NSDictionary *env=NSProcessInfo.processInfo.environment;
+    if ([env[@"ELDEN_NATIVE_GPU"] isEqual:@"1"]) {
+        // Compare individual operator families without repartitioning the graph.
+        NSArray *allow=[env[@"ELDEN_NATIVE_OPS"] componentsSeparatedByString:@","];
+        auto selected=[&](id kind) {
+            return [kind isKindOfClass:NSString.class] && (!allow || [allow containsObject:kind]);
+        };
+        if (selected(parameters[@"nextNative"])) _next=nil;
+        if ([contract isKindOfClass:NSString.class]) {
+            id plan=[NSJSONSerialization JSONObjectWithData:[contract dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+            NSArray *jobs=[plan isKindOfClass:NSDictionary.class] ? plan[@"jobs"] : nil;
+            if ([jobs isKindOfClass:NSArray.class] && jobs.count) {
+                _native=plan;
+                for (id job in jobs) {
+                    if (![job isKindOfClass:NSDictionary.class] || !selected(job[@"op"])) {
+                        _native=nil;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     return self;
 }
 - (void)dealloc {
@@ -295,6 +321,16 @@ static id<MLFeatureProvider> extended(NSURL *url,MLModel *model,id<MLFeatureProv
 }
 - (id<MLFeatureProvider>)predictionFromFeatures:(id<MLFeatureProvider>)input
                                       options:(MLPredictionOptions *)options error:(NSError **)error {
+    if (_native && !options.outputBackings.count) {
+        @autoreleasepool {
+            auto result=elden::gpu::predict(_native,_url,_interface,input);
+            if (result) {
+                if (_next) [EldenStagePool.shared prefetch:_next bytes:_nextBytes];
+                return result;
+            }
+        }
+        fprintf(stderr,"ADRENO %.12s fallback=program\n",_url.lastPathComponent.UTF8String);
+    }
     NSMutableDictionary *retained=[NSMutableDictionary dictionary];
     NSError *failure=nil;
     EldenStagePool *pool=EldenStagePool.shared;

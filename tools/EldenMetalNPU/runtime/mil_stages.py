@@ -135,6 +135,8 @@ def plan(
     streaming_projections=False,
     attention_matmul=False,
     query_tiles=False,
+    adreno_ops=(),
+    expand_palettes=False,
 ):
     if streaming_projections and not (pointwise and live_workspace):
         raise ValueError("Streaming projections require pointwise and live workspace")
@@ -215,6 +217,8 @@ def plan(
         streaming_projections=streaming_projections,
         attention_matmul=attention_matmul,
         query_tiles=query_tiles,
+        adreno_ops=adreno_ops,
+        expand_palettes=expand_palettes,
     )
 
 
@@ -269,6 +273,8 @@ def encode(
     streaming_projections=False,
     attention_matmul=False,
     query_tiles=False,
+    adreno_ops=(),
+    expand_palettes=False,
 ):
     from coremltools.proto import Model_pb2 as model
 
@@ -278,11 +284,6 @@ def encode(
     for name in final:
         feature(result.description.output, name, types[name])
     for lo, hi in itertools.pairwise(cuts):
-        stage = result.pipeline.models.add(specificationVersion=8)
-        stage.mlProgram.version = 1
-        f = stage.mlProgram.functions["main"]
-        f.opset = "CoreML7"
-        b = f.block_specializations[f.opset]
         created = set()
         used = set()
         graph = []
@@ -308,15 +309,7 @@ def encode(
         if len(cuts) == 2:
             external = initial
             outs = {name: types[name] for name in final}
-        for name in external:
-            feature(stage.description.input, name, types[name])
-            varout(f.inputs.add(), name, types[name])
-        for name in outs:
-            feature(stage.description.output, name, types[name])
-            b.outputs.append(name)
-        stage.description.metadata.userDefined["weightBytes"] = str(
-            sum(size(types[t]) for t in used)
-        )
+        meta = {}
         if pointwise:
             if __package__:
                 from .pointwise import lower
@@ -339,7 +332,6 @@ def encode(
                 from .attention import lower as lower_attention
             else:
                 from attention import lower as lower_attention
-            meta = stage.description.metadata.userDefined
             if query_tiles:
                 graph, count = lower_attention(
                     graph, types, attr, outs, query_bytes=64 << 20
@@ -352,16 +344,34 @@ def encode(
                 if count:
                     meta["attentionMatmuls"] = str(count * 2)
                 print("attention chains", count)
-        for tag, outputs, refs, attrs in graph:
-            o = b.operations.add()
-            o.type = tag
-            for name, ty in outputs.items():
-                varout(o.outputs.add(), name, ty)
-            for key, args in refs.items():
-                for name in args:
-                    o.inputs[key].arguments.add().name = name
-            for m in attr.finditer(attrs):
-                decode(o.attributes[m[1]], m[2], dims(m[3]), m[4])
+        parts = [(graph, external, outs, [])]
+        if adreno_ops:
+            if __package__:
+                from .native_ops import partition
+            else:
+                from native_ops import partition
+            # Lowerings create stage-local SSA names. Reserve the new ones
+            # across cuts without changing existing constants in later stages.
+            local = dict(external)
+            for _, declarations, _, _ in graph:
+                local.update(declarations)
+                for name, ty in declarations.items():
+                    types.setdefault(name, ty)
+            parts = partition(
+                graph, external, outs, local, attr, adreno_ops, expand_palettes
+            )
+        for body, args, results, jobs in parts:
+            stage = result.pipeline.models.add(specificationVersion=8)
+            info = stage.description.metadata.userDefined
+            info.update(meta)
+            info["weightBytes"] = str(
+                sum(size(types[t]) for t in used)
+                if len(parts) == 1
+                else sum(size(ty) for op in body if not op[2] for ty in op[1].values())
+            )
+            if jobs:
+                info["adrenoOps"] = json.dumps(jobs, sort_keys=True)
+            emit_stage(stage, body, args, results, types)
         print(
             "stage",
             lo,
@@ -370,6 +380,29 @@ def encode(
             *(sum(size(types[t]) for t in seq) >> 20 for seq in [used, external, outs]),
         )
     return result
+
+
+def emit_stage(stage, graph, external, outs, types):
+    stage.mlProgram.version = 1
+    f = stage.mlProgram.functions["main"]
+    f.opset = "CoreML7"
+    b = f.block_specializations[f.opset]
+    for name in external:
+        feature(stage.description.input, name, types[name])
+        varout(f.inputs.add(), name, types[name])
+    for name in outs:
+        feature(stage.description.output, name, types[name])
+        b.outputs.append(name)
+    for tag, outputs, refs, attrs in graph:
+        o = b.operations.add()
+        o.type = tag
+        for name, ty in outputs.items():
+            varout(o.outputs.add(), name, ty)
+        for key, args in refs.items():
+            for name in args:
+                o.inputs[key].arguments.add().name = name
+        for m in attr.finditer(attrs):
+            decode(o.attributes[m[1]], m[2], dims(m[3]), m[4])
 
 
 def compile_model(spec, folder, stem):
@@ -395,15 +428,24 @@ def register(outer, stage, digest, stages, interface=None):
     ).hexdigest()
     chain = outer.pipeline.models
     cost = int(stage.description.metadata.userDefined["weightBytes"])
+    jobs = stage.description.metadata.userDefined.get("adrenoOps")
     if chain:
         previous = chain[-1].customModel.parameters
         previous["next"].stringValue = key
         previous["nextBytes"].longValue = cost
+        if jobs:
+            previous["nextNative"].stringValue = json.loads(jobs)[0]["op"]
     f = chain.add(specificationVersion=8)
     f.description.CopyFrom(stage.description if interface is None else interface)
     f.customModel.className = "EldenProgramStage"
     f.customModel.parameters["stage"].stringValue = key
     f.customModel.parameters["weightBytes"].longValue = cost
+    if jobs:
+        if __package__:
+            from .native_ops import contract
+        else:
+            from native_ops import contract
+        f.customModel.parameters["adrenoOps"].stringValue = contract(stage, jobs)
     return stages / (key + ".mlmodelc")
 
 
@@ -519,7 +561,10 @@ def prepare_dense(graph, outer, weights, stages, mapped_weights):
             digest = weight_hash
             interface = None
             index = {}
-            if mapped_weights:
+            if (
+                mapped_weights
+                and "adrenoOps" not in stage.description.metadata.userDefined
+            ):
                 # The added parameters are internal to this one stage. Keep
                 # the input and output contracts of the outer pipeline.
                 interface = type(stage.description)()
@@ -561,6 +606,7 @@ def prepare(
     streaming_projections=False,
     attention_matmul=False,
     query_tiles=False,
+    adreno_ops=(),
 ):
     from coremltools.proto import Model_pb2 as model
 
@@ -580,9 +626,16 @@ def prepare(
         streaming_projections=streaming_projections,
         attention_matmul=attention_matmul,
         query_tiles=query_tiles,
+        adreno_ops=adreno_ops,
+        expand_palettes=bool(dense_weights or mapped_weights),
     )
     weights = source / "weights" / "weight.bin"
-    if len(graph.pipeline.models) < 2:
+    native = sum(
+        "adrenoOps" in s.description.metadata.userDefined for s in graph.pipeline.models
+    )
+    if adreno_ops and not native:
+        raise ValueError("No eligible native operators")
+    if len(graph.pipeline.models) < 2 and not native:
         meta = graph.pipeline.models[0].description.metadata.userDefined
         if not (spatial_norm or "attentionMatmuls" in meta or "queryTiles" in meta):
             raise ValueError("Graph fits a single stage. Use the original model")
@@ -608,7 +661,10 @@ def prepare(
             built.rename(dest / built.name)
         return
     if not weights.is_file():
-        raise ValueError("Missing weight file")
+        if not native or any("BLOBFILE(" in line for line in data):
+            raise ValueError("Missing weight file")
+        weights = None
+        dense_weights = mapped_weights = False
     stages = dest / "stages"
     stages.mkdir(exist_ok=True)
     outer = model.Model(specificationVersion=8)
@@ -621,16 +677,17 @@ def prepare(
 
 
 def prepare_shared(graph, outer, weights, stages):
-    digest = file_digest(weights)
+    digest = file_digest(weights) if weights else b""
     # One copy per backing file. Stages share this file independent of their
     # relative positions in the graph. Avoid a link to the source directory.
     saved = stages / (digest.hex() + ".bin")
-    if not saved.exists():
+    if weights and not saved.exists():
         shutil.copyfile(weights, saved)
     with tempfile.TemporaryDirectory(dir=stages.parent) as path:
         work = Path(path)
-        (work / "weights").mkdir()
-        os.link(saved, work / "weights" / "weight.bin")
+        if weights:
+            (work / "weights").mkdir()
+            os.link(saved, work / "weights" / "weight.bin")
         compiled = compile_model(graph, work, "program")
         for i, stage in enumerate(graph.pipeline.models):
             target = register(outer, stage, digest, stages)
@@ -639,7 +696,7 @@ def prepare_shared(graph, outer, weights, stages):
             original = compiled / ("model" + str(i))
             blob = original / "weights" / "weight.bin"
             if blob.exists():
-                if blob.stat().st_size != saved.stat().st_size:
+                if not weights or blob.stat().st_size != saved.stat().st_size:
                     raise ValueError("Compiler changed weight file")
                 with blob.open("rb") as b:
                     if hashlib.file_digest(b, "sha256").digest() != digest:
@@ -695,6 +752,17 @@ def main():
         help="map FP16 filters, optionally including sibling or all right-hand "
         "matrix operands (implies --dense-weights)",
     )
+    if __package__:
+        from .native_ops import KINDS
+    else:
+        from native_ops import KINDS
+    parser.add_argument(
+        "--adreno-op",
+        action="append",
+        choices=KINDS,
+        default=[],
+        help="isolate proven operators with a native Metal option and MLProgram fallback (repeatable)",
+    )
     args = parser.parse_args()
     if args.live_workspace and not args.pointwise:
         parser.error("--live-workspace requires --pointwise")
@@ -719,6 +787,7 @@ def main():
                 streaming_projections=args.streaming_projections,
                 attention_matmul=args.attention_matmul,
                 query_tiles=args.query_tiles,
+                adreno_ops=args.adreno_op,
                 dense_weights=args.dense_weights,
                 mapped_weights=args.mapped_weights,
             )

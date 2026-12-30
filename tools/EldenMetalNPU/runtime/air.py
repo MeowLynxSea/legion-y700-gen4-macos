@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build the matching TurnipMetal AIR plug-in on macOS from pinned sources."""
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from . import driver
 
@@ -26,6 +26,8 @@ def stage(root, work):
         if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
             raise ValueError("unexpected ABI header " + name)
     shutil.copytree(root / "compiler", work / "compiler")
+    for name in ("ComputeContract.h", "AirCompute.inc"):
+        shutil.copyfile(HERE / name, work / "compiler" / name)
     for name in driver.HEADERS:
         shutil.copyfile(root / name, work / name)
     subprocess.run(["git", "apply", "--no-index", "--whitespace=error", HERE / "compiler.patch"],
@@ -34,7 +36,7 @@ def stage(root, work):
 
 def toolchain(backend, llvm):
     config = (llvm / "build/include/llvm/Config/llvm-config.h").read_text()
-    defines = dict(re.findall(r"^#define LLVM_VERSION_(MAJOR|MINOR|PATCH) (\d+)$", config, re.M))
+    defines = dict(re.findall(r"^#define LLVM_VERSION_(MAJOR|MINOR|PATCH) (\d+)$", config, re.MULTILINE))
     if tuple(defines.get(k) for k in ("MAJOR", "MINOR", "PATCH")) != ("21", "1", "8"):
         raise ValueError("expected the pinned LLVM 21.1.8 build")
     flags = (backend / "flags").read_text().splitlines()

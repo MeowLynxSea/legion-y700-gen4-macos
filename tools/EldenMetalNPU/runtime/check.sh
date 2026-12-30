@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp/check" "$tmp/wave" "$tmp/store" "$tmp/submission" "$tmp/trace" "$tmp/panel.metal"; rmdir "$tmp"' EXIT
+trap 'rm -f "$tmp/air" "$tmp/check" "$tmp/contract" "$tmp/wave" "$tmp/store" "$tmp/adreno" "$tmp/submission" "$tmp/trace" "$tmp/panel.metal"; rmdir "$tmp"' EXIT
 xcrun clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
     -fno-sanitize-recover=all test_panels.cpp -o "$tmp/check"
 "$tmp/check"
@@ -18,10 +18,28 @@ if ! "$tmp/submission" 2>"$tmp/trace"; then
     exit 1
 fi
 
+xcrun clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -fno-sanitize-recover=all test_contract.cpp -o "$tmp/contract"
+"$tmp/contract"
+
 # Optional. Requires a real Metal device. Use the exact production source.
 if [[ "${1:-}" == --metal ]]; then
     sed -n '/static NSString \*panelSource=/,/^)msl";/{/static NSString/d;/^)msl";/d;p;}' PanelGPU.inc >"$tmp/panel.metal"
     xcrun clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fobjc-arc test_array_store.mm \
         -o "$tmp/store" -framework Metal -framework Foundation
     "$tmp/store" "$tmp/panel.metal"
+    xcrun clang++ -std=c++17 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror -fobjc-arc test_adreno.mm \
+        -o "$tmp/adreno" -framework Metal -framework Foundation
+    "$tmp/adreno"
+fi
+
+# Optional host AIR end-to-end test. Pass the matching pinned source,
+# Vulkan headers and the directory with the freshly built arm64e plug-in.
+if [[ "${1:-}" == --air ]]; then
+    resources=$(cd "$4" && pwd)
+    xcrun clang++ -arch arm64e -mmacosx-version-min=26.0 -std=c++20 -fobjc-arc -Wall -Wextra -Werror \
+        -I"$2" -I"$3" -L"$resources" -Wl,-rpath,"$resources" -lAdrenoCompiler test_native_air.mm \
+        -framework Metal -framework Foundation -o "$tmp/air"
+    codesign -fs - "$tmp/air"
+    "$tmp/air"
 fi

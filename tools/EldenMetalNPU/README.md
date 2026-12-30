@@ -71,6 +71,22 @@ tools/EldenMetalNPU/build/planeprobe
 * [队列](runtime/Queue.inc) 以四个 4 MiB 槽提交有效的 32×32 数据块，分别测量 GPU、DSP、转换、排队与等待。相邻网格须同编码器、输入相同、无写入冲突且持有连续的队列使用权才复用转换结果。后续写回依赖 GPU 队列顺序。批量乘按独立输出平面分工，每波最多四个平面。系统分工共享物理页后仍有格式转换、片上存储搬运、缓存维护和同步成本。
 * [向量路径](runtime/Vector.inc) 在第一次运行时保留原网格结果，校验替代归约的全部输出和时间戳。只有结果有限、有变化、误差合格且实测节省超过 10% 才在该流水线使用。隔离诊断构建仅在 `ELDEN_VECTOR_AUDIT=1` 时额外测 HMX，保留 GPU 原结果。该开关只能用于诊断。没有按应用名、模型名、函数名或固定矩阵清单选择路径。
 
+### TurnipMetal 直接识别计算内核
+
+实验性系统包通过 [air.py](runtime/air.py) 和 [driver.py](runtime/driver.py) 一起构建编译插件和驱动。启用系统实验开关后创建的设备沿用 Apple7 能力，分派时再次检查开关。应用照常创建 Metal 管线并提交工作，无需修改应用、导出模型、转换 MIL 或加载阶段执行器。这里选择的替代实现只在 GPU 上执行，不计入 DSP 工作量。
+
+* [编译插件](runtime/AirCompute.inc) 从 AIR 的控制流、指针下标、精度、循环携带值及最终写入表达式推导运算与布局。编译结果保留原始机器码，匹配时在其后附上[定长的参数描述](runtime/ComputeContract.h)。旧缓存、未知格式和无证明的管线不会进入这条替换路径。
+* 目前识别 FP16 或 FP32 存储、FP32 快速数学运算的标量循环。包括 NN、NT、同批次矩阵乘、按行或按列加偏置的 1×1 投影、矩阵向量乘、逐行点积、求和、均值、最大值、稳定 Softmax、LayerNorm、RMSNorm 和带偏置的 3×3 Winograd 卷积。归一化可带逐通道缩放，支持连续行及紧密的行×通道×列布局。卷积要求 NCHW、OIHW、单图、单组、单位步长和膨胀、四周补一。
+* [系统分派器](runtime/NativeDispatch.inc) 仅接收直接、串行、使用编码器自身绑定的网格。尺寸来源限于编译常量、实际网格或最近四次小型 `setBytes` 绑定的有效副本，每份至多 64 字节。检查资源掩码、参数来源、溢出、地址范围、别名、精度及线程组限制。动态参数缓冲、并发或间接命令、无跟踪资源、IOSurface、稀疏内存、未识别的融合运算和严格浮点路径不参与替换。只有框架实际下发符合条件的 AIR 才有机会命中。
+* 每条管线至多记录八种几何与 epsilon 组合。首次试算保留原输出，在同一个命令缓冲内保存原输出快照并计算独立候选。完成回调核对全部结果和两段 GPU 时间戳。只有结果有限、有变化、误差合格且候选时间低于原时间的 90% 才会在后续使用。获选后直接读写应用缓冲区，Winograd 和长行归约仍需工作区。单个输出至多 32 MiB，每次录制最多四次试算，临时数据缓冲合计至多 224 MiB。首次编译、验证快照和主机比对均有成本。参数和临时资源在发出替代命令前准备完毕，无法准备则执行原网格。
+
+主机验证使用匹配的 TurnipMetal 源码、Vulkan 头文件目录和包含刚构建的 `libAdrenoCompiler.dylib` 的目录。测试专用的 AIR 提取仅用于本仓库的合成着色器。设备控制组和计数解释见[复测记录](GPU_DIAGNOSIS.md#系统驱动透明替换)。
+
+```sh
+bash runtime/check.sh --metal
+bash runtime/check.sh --air "$TURNIPMETAL" "$VULKAN" "$RESOURCES"
+```
+
 ### 原生框架与大图内存
 
 [离线验证记录](OFFLINE.md)列出编译器指令统计、流式计划、Mac 数值和完整出图对照，以及待在平板上验证的指标。
@@ -114,6 +130,22 @@ python3 runtime/mil_stages.py --budget-mib 450 --query-tiles tiled source/decode
 * `STAGE` 的 `hit` 取 0、1、2，分别表示按需加载、复用和预加载。预测临时对象释放后记录驻留成本、预算及准入原因 `admission`。等待、同步加载、预测、复制、释放均以微秒记录，编译可能计入加载或首次预测。后台预加载与执行可能重叠，不能重复累加。可用的 `GPU` 记录来自全系统 busy 计数和时钟档位驻留，不能单独归属于当前进程。
 
 在测试副本中保留其余输入资产和原有可执行文件，在同一个测试进程中加载 `stage.dylib` 并将 `ELDEN_STAGE_DIRECTORY` 指向 `stages` 的绝对路径。库只在提供上述自定义模型声明的流水线中使用，不修改全局 MLModel 方法。外层负责生命周期，内层使用 CPU 与 GPU 配置，经 Metal 进入同一设备的分工判定。不要在整机全局设置注入变量。未发现支持的绑定或未通过校验时按 GPU 执行。完整的测试范围与风险见[硬件档案](HARDWARE.md)。
+
+### 可选的离线分段测试
+
+此选项只对可信的分段测试副本生效，保留 Apple7，不改变系统 NPU 开关。先构建 `runtime/build.sh` 中的 `stage.dylib`，按上文方法将其加载到测试进程。用可重复的 `--adreno-op` 选择转换时保留的候选，例如以下命令。
+
+```sh
+python3 runtime/mil_stages.py --budget-mib 450 --pointwise --live-workspace \
+  --streaming-projections --attention-matmul --mapped-weights all \
+  --adreno-op matmul --adreno-op conv --adreno-op softmax --adreno-op layer_norm \
+  native source/blocks/*.mlmodelc
+python3 runtime/mil_stages.py --budget-mib 450 --spatial-norm --query-tiles \
+  --adreno-op conv --adreno-op matmul --adreno-op instance_norm --adreno-op softmax \
+  native-decoder source/decoder.mlmodelc
+```
+
+只在单次测试进程中设置 `ELDEN_STAGE_DIRECTORY`。各输出目录拥有独立的 `stages`，一起运行时要合并相同摘要的内容并保留相对链接。`ELDEN_NATIVE_GPU` 默认关闭，设为 `1` 时才尝试命中。可再用 `ELDEN_NATIVE_OPS=softmax,layer_norm,instance_norm` 限定归约，或分别选 `conv`、`matmul`。未选中的阶段继续用已打包的 MLProgram。检查 `ADRENO` 日志中的 `jobs`、显式复制字节 `copied`、准备和提交等待时间，以及 `fallback=program`。详见[支持范围、主机误差与实机复测条件](GPU_DIAGNOSIS.md#用算子语义选择-adreno-内核)。
 
 ### 分块量化矩阵向量乘
 

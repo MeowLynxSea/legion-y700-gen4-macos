@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#pragma once
+// One source for the stage executor and the numerical qualification probe.
+// Storage precision is specialized at library creation. All accumulators,
+// including the sixteen planes of the Winograd product, are float.
+namespace elden::gpu {
+static NSString *const kernels=@R"metal(
+#include <metal_stdlib>
+using namespace metal;
+struct Shape { uint m,n,k,flags; float epsilon; uint first,count; };
+
+// One logical wave per group. With strided channels, eight neighbouring
+// positions share a wave and adjacent lanes read adjacent elements. The
+// butterfly never crosses a position. No private arrays or TG barriers.
+inline float fold(float v,uint width,uint step,bool maximum) {
+    for (uint mask=width/2;mask>=step;mask>>=1) {
+        float other=simd_shuffle_xor(v,ushort(mask));
+        v=maximum ? max(v,other) : v+other;
+    }
+    return v;
+}
+template<bool soft>
+inline void reduceRow(constant Shape &p,device const REAL *x,device const REAL *scale,
+                      device const REAL *bias,device REAL *y,uint2 block,uint lane,uint width) {
+    uint step=p.n>=8 ? 8 : 1;
+    uint col=block.x*step+lane%step;
+    uint base=block.y*p.k*p.n+col;
+    uint start=lane/step, stride=width/step;
+    bool active=col<p.n;
+    float v=soft ? -INFINITY : 0.0f;
+    if (active && (soft || !(p.flags&4))) for (uint i=start;i<p.k;i+=stride) {
+        float a=float(x[base+i*p.n]);
+        v=soft ? max(v,a) : v+a;
+    }
+    float center=fold(v,width,step,soft);
+    if (!soft) center/=float(p.k);
+    float sum=0;
+    if (active) for (uint i=start;i<p.k;i+=stride) {
+        float d=float(x[base+i*p.n])-center;
+        sum+=soft ? exp(d) : d*d;
+    }
+    sum=fold(sum,width,step,false);
+    float factor=soft ? 1.0f/sum : rsqrt(sum/float(p.k)+p.epsilon);
+    if (active) for (uint i=start;i<p.k;i+=stride) {
+        uint pos=base+i*p.n;
+        float d=float(x[pos])-center;
+        float out=(soft ? exp(d) : d)*factor;
+        if (!soft && (p.flags&1)) out*=float(scale[i]);
+        if (!soft && (p.flags&2)) out+=float(bias[i]);
+        y[pos]=REAL(out);
+    }
+}
+#define ROW(NAME,SOFT) \
+kernel void NAME(constant Shape &p [[buffer(0)]],device const REAL *x [[buffer(1)]], \
+                 device const REAL *g [[buffer(2)]],device const REAL *b [[buffer(3)]], \
+                 device REAL *y [[buffer(4)]],uint2 block [[threadgroup_position_in_grid]], \
+                 uint lane [[thread_index_in_threadgroup]]) { \
+    reduceRow<SOFT>(p,x,g,b,y,block,lane,32); \
+}
+ROW(normalize,false)
+ROW(softmax,true)
+
+// Flags select sum, mean, maximum, row-wise dot and matrix-vector.
+kernel void foldRows(constant Shape &p [[buffer(0)]],device const REAL *a [[buffer(1)]],
+                     device const REAL *b [[buffer(2)]],device REAL *out [[buffer(3)]],
+                     uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
+    bool maximum=p.flags==2;
+    float sum=maximum ? -INFINITY : 0;
+    uint base=row*p.k;
+    for (uint i=lane;i<p.k;i+=32) {
+        float x=float(a[base+i]);
+        if (p.flags>=3) x*=float(b[p.flags==3 ? base+i : i]);
+        sum=maximum ? max(sum,x) : sum+x;
+    }
+    sum=fold(sum,32,1,maximum);
+    if (!lane) out[row]=REAL(p.flags==1 ? sum/float(p.k) : sum);
+}
+
+// For a very long contiguous row, one wave would serialize the entire
+// image. Split the row, merge only float2 statistics, then fan out again.
+// Each partial is (mean, centered squared sum) or (max, shifted exp sum).
+kernel void partials(constant Shape &p [[buffer(0)]],device const REAL *x [[buffer(1)]],
+                     device float2 *stats [[buffer(2)]],uint2 block [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_threadgroup]]) {
+    uint lo=block.x*p.first,hi=min(lo+p.first,p.k);
+    x+=p.k*block.y;
+    float v=p.flags ? -INFINITY : 0;
+    for (uint i=lo+lane;i<hi;i+=32) v=p.flags ? max(v,float(x[i])) : v+float(x[i]);
+    v=fold(v,32,1,p.flags);
+    if (!p.flags) v/=float(hi-lo);
+    float sum=0;
+    for (uint i=lo+lane;i<hi;i+=32) {
+        float d=float(x[i])-v;
+        sum+=p.flags ? exp(d) : d*d;
+    }
+    sum=fold(sum,32,1,false);
+    if (!lane) stats[block.y*p.count+block.x]=float2(v,sum);
+}
+kernel void mergeRows(constant Shape &p [[buffer(0)]],device const float2 *stats [[buffer(1)]],
+                      device float2 *rows [[buffer(2)]],uint row [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_threadgroup]]) {
+    stats+=row*p.count;
+    float v=p.flags ? -INFINITY : 0;
+    for (uint i=lane;i<p.count;i+=32) {
+        float n=float(min(p.first,p.k-i*p.first));
+        v=p.flags ? max(v,stats[i].x) : v+n*stats[i].x;
+    }
+    v=fold(v,32,1,p.flags);
+    if (!p.flags) v/=float(p.k);
+    float sum=0;
+    for (uint i=lane;i<p.count;i+=32) {
+        float n=float(min(p.first,p.k-i*p.first)),d=stats[i].x-v;
+        sum+=p.flags ? stats[i].y*exp(d) : stats[i].y+n*d*d;
+    }
+    sum=fold(sum,32,1,false);
+    if (!lane) rows[row]=float2(v,p.flags ? 1.0f/sum : rsqrt(sum/float(p.k)+p.epsilon));
+}
+kernel void applyRows(constant Shape &p [[buffer(0)]],device const REAL *x [[buffer(1)]],
+                      device const float2 *rows [[buffer(2)]],device REAL *y [[buffer(3)]],
+                      uint2 block [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
+    float2 v=rows[block.y];
+    uint lo=block.x*p.first,hi=min(lo+p.first,p.k);
+    for (uint i=lo+lane;i<hi;i+=64) {
+        uint j=block.y*p.k+i;
+        float d=float(x[j])-v.x;
+        y[j]=REAL((p.flags ? exp(d) : d)*v.y);
+    }
+}
+
+// Each lane owns 4x4 results. A full 64x64 tile doubles reuse per
+// K-slab over 32x32 with the same register block per lane.
+// K-major scratch on B lets both NN and NT use the same inner loop.
+template<bool full,uint tile,bool biased>
+inline void multiply(constant Shape &p,device const REAL *a,device const REAL *b,
+                     device REAL *out,device const REAL *bias,uint3 block,uint t,
+                     threadgroup REAL *left,threadgroup REAL *right) {
+    typedef vec<REAL,4> V4;
+    constexpr uint step=tile/4,pack=128/tile;
+    typedef vec<REAL,pack> Load;
+    uint r=block.y*tile,c=block.x*tile,row=t/step,col=(t%step)*4;
+    a+=block.z*p.k*p.m; b+=block.z*p.k*p.n; out+=block.z*p.m*p.n;
+    float4 s0=0,s1=0,s2=0,s3=0;
+    for (uint base=0;base<p.k;base+=8) {
+        if (base) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (full) {
+            // Exactly one contiguous vector per thread per operand.
+            uint i=t*pack,line=i/8,d=base+i%8;
+            *((threadgroup Load *)(left+i))=*((device const Load *)(a+(r+line)*p.k+d));
+            if (p.flags) {
+                Load bv=*((device const Load *)(b+(c+line)*p.k+d));
+                for (uint j=0;j<pack;j++) right[((i%8)+j)*tile+line]=bv[j];
+            } else {
+                *((threadgroup Load *)(right+i))=*((device const Load *)(b+(base+i/tile)*p.n+c+i%tile));
+            }
+        } else {
+            #pragma clang loop unroll(disable)
+            for (uint j=0;j<pack;j++) {
+                uint i=t+step*step*j, line=i/8, d=base+i%8;
+                left[i]=(r+line<p.m && d<p.k) ? a[(r+line)*p.k+d] : REAL(0);
+                if (p.flags) {
+                    right[(i%8)*tile+line]=(c+line<p.n && d<p.k) ? b[(c+line)*p.k+d] : REAL(0);
+                } else {
+                    uint k=base+i/tile,n=c+i%tile;
+                    right[i]=(n<p.n && k<p.k) ? b[k*p.n+n] : REAL(0);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll_count(2)
+        for (uint k=0;k<8;k++) {
+            uint i=k*tile+col;
+            float4 v=float4(right[i],right[i+1],right[i+2],right[i+3]);
+            s0=fma(float(left[row*8+k]),v,s0);
+            s1=fma(float(left[(row+1*step)*8+k]),v,s1);
+            s2=fma(float(left[(row+2*step)*8+k]),v,s2);
+            s3=fma(float(left[(row+3*step)*8+k]),v,s3);
+        }
+    }
+    if (biased && p.first==1) {
+        uint y=r+row;
+        if (y<p.m) s0+=float(bias[y]);
+        if (y+step<p.m) s1+=float(bias[y+step]);
+        if (y+2*step<p.m) s2+=float(bias[y+2*step]);
+        if (y+3*step<p.m) s3+=float(bias[y+3*step]);
+    } else if (biased && p.first==2) {
+        float4 offset=0;
+        for (uint j=0;j<4;j++) if (c+col+j<p.n) offset[j]=float(bias[c+col+j]);
+        s0+=offset; s1+=offset; s2+=offset; s3+=offset;
+    }
+    if (full) {
+        device REAL *v=out+(r+row)*p.n+c+col;
+        *((device V4 *)v)=V4(s0);
+        *((device V4 *)(v+1*step*p.n))=V4(s1);
+        *((device V4 *)(v+2*step*p.n))=V4(s2);
+        *((device V4 *)(v+3*step*p.n))=V4(s3);
+        return;
+    }
+    #pragma clang loop unroll(full)
+    for (uint j=0;j<4;j++) if (c+col+j<p.n) {
+        uint y=r+row, x=c+col+j;
+        if (y<p.m) out[y*p.n+x]=REAL(s0[j]);
+        if (y+1*step<p.m) out[(y+1*step)*p.n+x]=REAL(s1[j]);
+        if (y+2*step<p.m) out[(y+2*step)*p.n+x]=REAL(s2[j]);
+        if (y+3*step<p.m) out[(y+3*step)*p.n+x]=REAL(s3[j]);
+    }
+}
+
+#define GEMM(NAME,FULL,TILE,BIASED) \
+kernel void NAME(constant Shape &p [[buffer(0)]],device const REAL *a [[buffer(1)]], \
+                 device const REAL *b [[buffer(2)]],device REAL *out [[buffer(3)]], \
+                 device const REAL *bias [[buffer(4)]],uint3 block [[threadgroup_position_in_grid]],uint t [[thread_index_in_threadgroup]]) { \
+    alignas(16) threadgroup REAL left[8*TILE],right[8*TILE]; \
+    multiply<FULL,TILE,BIASED>(p,a,b,out,bias,block,t,left,right); \
+}
+// Specialize the epilogue so ordinary products pay no bias loads or branches.
+GEMM(product,false,32,false)
+GEMM(alignedProduct,true,32,false)
+GEMM(wideProduct,true,64,false)
+GEMM(projection,false,32,true)
+GEMM(alignedProjection,true,32,true)
+GEMM(wideProjection,true,64,true)
+
+// F(2x2,3x3) with NCHW input and OIHW filters. One work item per
+// (channel,tile). Planes have packed strides even in the last band.
+// Shape m,n,k,flags = output channels, width, input channels, height.
+inline float4 filterTile(float a,float b,float c) {
+    return float4(a,(a+b+c)*0.5f,(a-b+c)*0.5f,c);
+}
+inline float4 inputTile(float4 x) { return float4(x.x-x.z,x.y+x.z,x.z-x.y,x.y-x.w); }
+inline float2 resultTile(float4 x) { return float2(x.x+x.y+x.z,x.y-x.z-x.w); }
+kernel void filters(constant Shape &p [[buffer(0)]],device const REAL *w [[buffer(1)]],
+                    device float *u [[buffer(2)]],uint i [[thread_position_in_grid]]) {
+    uint pitch=p.m*p.k;
+    if (i>=pitch) return;
+    w+=9*i;
+    float4 a=filterTile(w[0],w[1],w[2]),b=filterTile(w[3],w[4],w[5]),c=filterTile(w[6],w[7],w[8]);
+    for (uint j=0;j<4;j++) {
+        float4 v=filterTile(a[j],b[j],c[j]);
+        for (uint l=0;l<4;l++) u[(4*l+j)*pitch+i]=v[l];
+    }
+}
+inline uint3 tile(constant Shape &p,uint i) {
+    uint tw=(p.n+1)/2,th=(p.flags+1)/2;
+    return uint3(2*(i%tw),2*((i/tw)%th),i/(tw*th));
+}
+kernel void transform(constant Shape &p [[buffer(0)]],device const REAL *x [[buffer(1)]],
+                      device float *v [[buffer(2)]],uint2 id [[thread_position_in_grid]]) {
+    if (id.x>=p.count) return;
+    uint3 pos=tile(p,p.first+id.x);
+    x+=(pos.z*p.k+id.y)*p.n*p.flags;
+    float4 rows[4];
+    #pragma clang loop unroll(full)
+    for (uint y=0;y<4;y++) {
+        float4 d=0;
+        uint r=pos.y+y-1;
+        #pragma clang loop unroll(full)
+        for (uint j=0;j<4;j++) {
+            uint c=pos.x+j-1;
+            if (c<p.n && r<p.flags) d[j]=float(x[r*p.n+c]);
+        }
+        rows[y]=inputTile(d);
+    }
+    #pragma clang loop unroll(full)
+    for (uint j=0;j<4;j++) {
+        float4 d=inputTile(float4(rows[0][j],rows[1][j],rows[2][j],rows[3][j]));
+        for (uint y=0;y<4;y++) v[((4*y+j)*p.k+id.y)*p.count+id.x]=d[y];
+    }
+}
+kernel void inverse(constant Shape &p [[buffer(0)]],device const float *z [[buffer(1)]],
+                    device const REAL *bias [[buffer(2)]],device REAL *out [[buffer(3)]],
+                    uint2 id [[thread_position_in_grid]]) {
+    if (id.x>=p.count) return;
+    uint3 pos=tile(p,p.first+id.x);
+    out+=(pos.z*p.m+id.y)*p.n*p.flags;
+    float2 rows[4];
+    #pragma clang loop unroll(full)
+    for (uint y=0;y<4;y++) {
+        float4 v;
+        for (uint j=0;j<4;j++) v[j]=z[((4*y+j)*p.m+id.y)*p.count+id.x];
+        rows[y]=resultTile(v);
+    }
+    float b=bias[id.y];
+    #pragma clang loop unroll(full)
+    for (uint j=0;j<2;j++) if (pos.x+j<p.n) {
+        float2 v=resultTile(float4(rows[0][j],rows[1][j],rows[2][j],rows[3][j]))+b;
+        out[pos.y*p.n+pos.x+j]=REAL(v.x);
+        if (pos.y+1<p.flags) out[(pos.y+1)*p.n+pos.x+j]=REAL(v.y);
+    }
+}
+)metal";
+}
