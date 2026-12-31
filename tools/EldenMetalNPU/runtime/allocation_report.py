@@ -60,7 +60,9 @@ def summarize(log, monitor, mode):
     seen = set()
     failures = []
     unmaps = 0
+    logical_bytes = Counter()
     admissions = Counter()
+    events = Counter()
     admitted_bytes = Counter()
     remaps = failed = moved = unobserved = 0
     for line in lines:
@@ -72,6 +74,10 @@ def summarize(log, monitor, mode):
             if phase != "unet2":
                 raise ValueError("missing or duplicate UNet marker")
             phase = "after_unet2"
+        elif line.startswith("GPURESIDENT event="):
+            if not mode:
+                raise ValueError("unexpected residency event")
+            events[line.split("=", 1)[1]] += 1
         elif line.startswith("GPURESIDENT admission="):
             if not mode:
                 raise ValueError("unexpected residency event")
@@ -89,6 +95,9 @@ def summarize(log, monitor, mode):
                                 ("seq", "kind", "bytes", "bo_bytes", "available", "stage", "rc")}))
             if row["kind"] in ("remap", "unmap") and not mode:
                 raise ValueError("residency disabled")
+            if row["kind"] in ("unmap", "remap") and row["ok"] == "1":
+                # Logical bytes count repeated uses too. Kernel unpin may lag.
+                logical_bytes[row["kind"]] += int(row["bytes"])
             if row["kind"] == "unmap":
                 unmaps += row["ok"] == "1"
             if row["kind"] == "remap":
@@ -104,10 +113,11 @@ def summarize(log, monitor, mode):
     for key in ("PNG", "LATENT"):
         hashes = re.findall(rf"^{key}_SHA256=([0-9a-f]{{64}})$", log, re.M)
         result[key.lower() + "_sha256"] = hashes[0] if len(hashes) == 1 else UNKNOWN
-    result.update(admissions=dict(admissions), admission_bytes=dict(admitted_bytes),
-                  unmap_requests=unmaps,
+    result.update(events=dict(events), admissions=dict(admissions), admission_bytes=dict(admitted_bytes),
+                  unmap_requests=unmaps, unmap_logical_bytes=logical_bytes["unmap"],
+                  remap_logical_bytes=logical_bytes["remap"],
                   stopped="GPURESIDENT state=stopped" in lines,
-                  residency=mode, exit=status, complete=complete, failures=failures,
+                  residency=mode, exit=status, unet2_ok=phase == "after_unet2", complete=complete, failures=failures,
                   remaps=remaps, remap_failed=failed, changed_va=moved if not unobserved else UNKNOWN,
                   wall_s=float(wall[0]) if len(wall) == 1 else UNKNOWN,
                   saved_s=float(saved[0]) if complete else UNKNOWN)
@@ -144,9 +154,15 @@ def compare(root, partial=False):
     off = [row for row in successful if not row["residency"]]
     exercised = all(k in runs and runs[k]["unmap_requests"] > 0 and runs[k]["remaps"] > 0
                     for k in ("b1", "b2"))
+    # A decoder allocation can fail after a complete UNet pass. Never
+    # count its intermediate digest as a successful image comparison.
+    latents = [row["latent_sha256"] for row in runs.values() if row["residency"] and row["unet2_ok"]]
+    latent_status = UNKNOWN
+    if len(latents) == 2 and UNKNOWN not in latents:
+        latent_status = "match" if latents[0] == latents[1] else "different"
     return dict(identity=identity, full_series=not partial, missing=[k for k in ORDER if k not in runs],
                 completion=completion,
-                repeated_on=output_status(on),
+                repeated_on=output_status(on), repeated_on_latent=latent_status,
                 against_off=output_status(successful) if on and off else UNKNOWN,
                 remapped_in_both=exercised, runs=runs)
 

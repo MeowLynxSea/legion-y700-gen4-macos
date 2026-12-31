@@ -39,9 +39,18 @@ stop() { echo "STOP $name $1" >&2; exit 75; }
 unsafe() {
     grep -Eq '(faults|recoveries|lost|jobs_failed|jobs_replayed|failures|watchdog) [1-9]|LOST' "$mon"
 }
+# A logged-in owner may leave the device unattended. Require a stable
+# console and three minutes without HID input throughout the measurement.
+console=$(stat -f %u /dev/console)
+idle() {
+    [[ $console == 0 || $console == "$owner" ]] || return 1
+    [[ $(stat -f %u /dev/console) == "$console" ]] || return 1
+    ioreg -rc IOHIDSystem | awk '/"HIDIdleTime" = [0-9]+$/ {n++; if ($NF < 180000000000) busy=1}
+                                END {exit (!n || busy)}'
+}
 baseline=
 for name in a1 b1 b2 a2; do
-    [[ $(stat -f %u /dev/console) == 0 ]] || stop busy
+    idle || stop busy
     if pgrep -x wai >/dev/null || ! npu_off; then exit 75; fi
     # New paths can trigger a fresh ~6 GiB compiled cache plus temporary
     # packages. Leave headroom, never remove any existing application cache.
@@ -57,7 +66,7 @@ for name in a1 b1 b2 a2; do
     mon="$out/$name.mon"
     identity >"$out/$name.id"
     cmp "$out/a1.id" "$out/$name.id"
-    [[ $(stat -f %u /dev/console) == 0 ]] && ! pgrep -x wai >/dev/null && npu_off || stop busy
+    idle && ! pgrep -x wai >/dev/null && npu_off || stop busy
     run=(/usr/bin/time -p env)
     if [[ $EUID == 0 ]]; then run=(sudo -n -Hu "#$owner" "${run[@]}"); fi
     flags=(ELDEN_PROFILE_RATE=0 ELDEN_PROFILE_ALLOC=1 ELDEN_PROFILE_ORIGINAL=1 ELDEN_NATIVE_CONTROL=1)
@@ -93,7 +102,7 @@ for name in a1 b1 b2 a2; do
     while kill -0 "$job" 2>/dev/null; do
         sleep 3
         sample >>"$mon"
-        if unsafe || [[ $(stat -f %u /dev/console) != 0 ]] || ! npu_off; then
+        if unsafe || ! idle || ! npu_off; then
             # Only stop this series' own workload, never a different session.
             for pid in $(pgrep -x wai || true); do
                 if lsof -a -d cwd -p "$pid" -Fn | grep -Fxq "n$dir"; then kill -TERM "$pid" || true; fi

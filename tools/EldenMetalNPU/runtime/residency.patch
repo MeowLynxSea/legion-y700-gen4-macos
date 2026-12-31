@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 --- a/driver/Buffer.h
 +++ b/driver/Buffer.h
-@@ -1,16 +1,26 @@
+@@ -1,16 +1,27 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
  #pragma once
  #import "Memory.h"
-+#include "ComputePages.h"
++#include "FilePages.h"
 
  NS_ASSUME_NONNULL_BEGIN
 
@@ -26,15 +26,16 @@
 +    BindingAddress _address;
 +    std::unique_ptr<elden::residency::Mapping> _mapping;
 +    std::unique_ptr<elden::residency::PageOwner> _pages;
++    std::unique_ptr<elden::residency::FileView> _file;
      NSUInteger _length;
      VkDeviceSize _memoryOffset;                        // of its first byte in the VkDeviceMemory
      std::unique_ptr<SparseTiles> _sparse;              // null for a buffer with memory of its own
-@@ -30,6 +40,8 @@
+@@ -30,6 +41,8 @@
  // A buffer that gets its place in a heap from bindAtOffset:.
  - (instancetype)initInHeapOf:(AdrenoDevice *)device memory:(AdrenoMemory *)memory length:(NSUInteger)length options:(MTLResourceOptions)options;
  - (void)bindAtOffset:(NSUInteger)offset;
 +- (bool)acquireMapping:(bool)permanent;
-+- (void)releaseMapping;
++- (void)releaseMapping:(elden::residency::Retired &)retired;
  @end
 
  NS_ASSUME_NONNULL_END
@@ -55,7 +56,7 @@
 
  @implementation AdrenoBuffer
 
-@@ -33,6 +41,26 @@
+@@ -33,6 +41,33 @@
          logRefusal([NSString stringWithFormat:@"a buffer over %lu bytes, storage mode %lu", length, storage]);
          return nil;
      }
@@ -63,13 +64,20 @@
 +    const auto base = uintptr_t(bytes) & ~uintptr_t(vm_page_mask);
 +    elden::residency::Identity identity{};
 +    std::unique_ptr<elden::residency::PageOwner> owner;
++    std::unique_ptr<elden::residency::FileView> file;
 +    const char *reason = "unknown_pages";
-+    if (profile && length >= (1u<<20) && isTracked(options) &&
++    if (profile &&
 +        uintptr_t(bytes) <= UINTPTR_MAX - vm_page_mask &&
 +        length <= UINTPTR_MAX - uintptr_t(bytes) - vm_page_mask) {
 +        const auto span = mach_vm_round_page(uintptr_t(bytes) - base + length);
-+        identity = elden::residency::privatePages(base, span, elden::residency::Phase::Admission, {}, &reason);
-+        if (identity.object) {
++        // Small views participate in the ownership count but never drop.
++        file = elden::residency::FileView::open(base, span, (__bridge const void *)device, &reason);
++        if (length >= (1u<<20) && isTracked(options)) {
++            if (file) identity = file->identity();
++            else if (!strcmp(reason, "unknown_pages"))
++                identity = elden::residency::privatePages(base, span, elden::residency::Phase::Admission, {}, &reason);
++        }
++        if (identity.object && !file) {
 +            owner = std::make_unique<elden::residency::PageOwner>();
 +            if (!owner->retain(base, span) ||
 +                elden::residency::privatePages(base, span, elden::residency::Phase::Retained, identity) != identity) {
@@ -82,13 +90,16 @@
      AdrenoMemory *memory = [AdrenoMemory importBytes:bytes
                                                length:length
                                               tracked:isTracked(options)
-@@ -41,7 +69,54 @@
+@@ -41,7 +76,62 @@
      if (!memory) return nil;
      self = [self initInHeapOf:device memory:memory length:length options:options];
      [self bindAtOffset:0];
 -    return self;
 +    if (self && profile) {
-+        _mapping = std::make_unique<elden::residency::Mapping>(base, memory->_allocation.bytes, identity);
++        if (file) file->imported();
++        _file = std::move(file);
++        _mapping = std::make_unique<elden::residency::Mapping>(base, memory->_allocation.bytes, identity,
++            _file ? _file->group() : nullptr, uintptr_t(bytes), length);
 +        _pages = std::move(owner);
 +        if (identity.object) _address.owner = self;
 +    }
@@ -105,7 +116,8 @@
 +        auto *gpu = self->_device->_gpu;
 +        auto valid = [&] {
 +            return !adreno::lost(gpu) &&
-+                elden::residency::privatePages(base, a.bytes, elden::residency::Phase::Restore, expected) == expected;
++                (self->_file ? self->_file->check(elden::residency::Phase::Restore) :
++                    elden::residency::privatePages(base, a.bytes, elden::residency::Phase::Restore, expected)) == expected;
 +        };
 +        adreno::Allocation fresh{};
 +        if (!valid()) {
@@ -119,26 +131,30 @@
 +            elden::residency::stopped.store(true);
 +            return false;
 +        }
++        if (self->_file) self->_file->imported();
 +        a.memory = fresh.memory;
 +        a.address = fresh.address + a.offset;
 +        self->_address.value = a.address;
 +        return true;
 +    });
 +}
-+- (void)releaseMapping {
++- (void)releaseMapping:(elden::residency::Retired &)retired {
 +    auto &a = _memory->_allocation;
 +    _mapping->retire([&](elden::residency::Identity expected) {
 +        if (adreno::lost(_device->_gpu)) return elden::residency::Identity{};
++        if (_file) return _file->check(elden::residency::Phase::Release);
 +        return elden::residency::privatePages(uintptr_t(a.contents) - a.offset, a.bytes, elden::residency::Phase::Release, expected);
 +    }, [&] {
-+        adreno::free(_device->_gpu, a);
++        if (_file) {
++            _file->detach(retired, [gpu = _device->_gpu, old = a] { adreno::free(gpu, old); });
++        } else adreno::free(_device->_gpu, a);
 +        a.memory = VK_NULL_HANDLE;
 +        a.address = _address.value = 0;
 +    });
  }
 
  - (instancetype)initWithDevice:(AdrenoDevice *)device
-@@ -78,7 +153,7 @@
+@@ -78,7 +168,7 @@
 
  - (void)bindAtOffset:(NSUInteger)offset {
      _memoryOffset = _memory->_allocation.offset + offset;
@@ -218,7 +234,7 @@
 +    if (buffer && buffer->_address.owner) {
 +        if (!_recording.computeUses.bind(buffer->_mapping.get(),
 +                [buffer] { return [buffer acquireMapping:false]; },
-+                [buffer] { [buffer releaseMapping]; })) {
++                [buffer](elden::residency::Retired &retired) { [buffer releaseMapping:retired]; })) {
 +            _recording.failWithoutMemoryFor(@"compute buffer import");
 +            arguments.setBuffer(nil, offset, index);
 +            return;
@@ -276,32 +292,6 @@
      char *contents = static_cast<char *>(buffer.contents);
      _contents = contents ? contents + offset : nullptr;
  }
---- a/driver/ResidencySet.mm
-+++ b/driver/ResidencySet.mm
-@@ -1,5 +1,6 @@
- // SPDX-License-Identifier: BSD-2-Clause-Patent
- #import "ResidencySet.h"
-+#import "Buffer.h"
-
- @implementation AdrenoResidencySet {
-     AdrenoDevice *__unsafe_unretained _device;
-@@ -20,11 +21,15 @@
- - (id<MTLDevice>)device { return _device; }
-
- - (void)addAllocation:(id<MTLAllocation>)allocation {
-+    if ([(id)allocation isKindOfClass:AdrenoBuffer.class]) {
-+        AdrenoBuffer *buffer = (AdrenoBuffer *)allocation;
-+        if (buffer->_address.owner) (void)buffer.gpuAddress;
-+    }
-     @synchronized(self) { [_wanted addObject:allocation]; }
- }
- - (void)addAllocations:(const id<MTLAllocation> __unsafe_unretained [])allocations count:(NSUInteger)count {
-     @synchronized(self) {
--        for (NSUInteger i = 0; i < count; i++) [_wanted addObject:allocations[i]];
-+        for (NSUInteger i = 0; i < count; i++) [self addAllocation:allocations[i]];
-     }
- }
- - (void)removeAllocation:(id<MTLAllocation>)allocation {
 --- a/driver/Tensor.mm
 +++ b/driver/Tensor.mm
 @@ -150,13 +150,13 @@

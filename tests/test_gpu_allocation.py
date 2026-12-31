@@ -84,11 +84,13 @@ RESULT=0
                     log = log.replace("residency=1", "residency=0").replace("remap", "nocopy")
                 else:
                     log = log.replace("UNET1_OK", "UNET1_OK\nGPURESIDENT admission=candidate bytes=1048576\n"
-                                      "GPUALLOC seq=2 kind=unmap ok=1")
+                                      "GPUALLOC seq=2 kind=unmap bytes=123 ok=1")
                 (root / (name + ".log")).write_text(log)
                 (root / (name + ".mon")).write_text(monitor)
             report = compare(root)
             self.assertTrue(report["remapped_in_both"])
+            self.assertEqual(report["runs"]["b1"]["unmap_logical_bytes"], 123)
+            self.assertEqual(report["runs"]["b2"]["remap_logical_bytes"], 123)
             self.assertEqual(report["runs"]["b1"]["admissions"], {"candidate": 1})
             self.assertEqual(report["against_off"], "match")
             self.assertEqual(report["repeated_on"], "match")
@@ -96,6 +98,41 @@ RESULT=0
             b2.write_text(b2.read_text().replace("2"*64, "3"*64))
             self.assertEqual(compare(root)["repeated_on"], "different")
             self.assertEqual(compare(root)["against_off"], "different")
+
+    def test_failed_decode_preserves_only_latent_comparison(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for name in ("a1", "b1", "b2"):
+                (root / (name + ".id")).write_text("a" * 64)
+                log = self.log.split("SAVED")[0]
+                if name.startswith("a"):
+                    log = log.replace("residency=1", "residency=0").replace("remap", "nocopy")
+                    log = log.replace("UNET2_OK", "")
+                else:
+                    log += "LATENT_SHA256=" + "1" * 64 + "\n"
+                (root / (name + ".log")).write_text(log + "RESULT=134\n")
+                (root / (name + ".mon")).write_text(self.monitor)
+            report = compare(root, partial=True)
+            self.assertEqual(report["completion"]["on"], "0/2")
+            self.assertEqual(report["repeated_on"], "unknown")
+            self.assertEqual(report["repeated_on_latent"], "match")
+            self.assertFalse(report["runs"]["a1"]["unet2_ok"])
+            b2 = root / "b2.log"
+            b2.write_text(b2.read_text().replace("1" * 64, "2" * 64))
+            self.assertEqual(compare(root, partial=True)["repeated_on_latent"], "different")
+            b2.write_text(b2.read_text().replace("UNET2_OK", ""))
+            self.assertEqual(compare(root, partial=True)["repeated_on_latent"], "unknown")
+
+    def test_residency_events_are_not_releases(self):
+        data = self.log.replace("UNET1_OK", "UNET1_OK\nGPURESIDENT admission=file bytes=1048576\n"
+                                "GPURESIDENT event=member\nGPURESIDENT event=file_hold\n"
+                                "GPURESIDENT event=member").replace("kind=remap", "kind=nocopy")
+        result = summarize(data, self.monitor, 1)
+        self.assertEqual(result["admission_bytes"], {"file": 1048576})
+        self.assertEqual(result["events"], {"member": 2, "file_hold": 1})
+        self.assertEqual((result["unmap_requests"], result["remaps"]), (0, 0))
+        with self.assertRaises(ValueError):
+            summarize(data.replace("residency=1", "residency=0"), self.monitor, 0)
 
     def test_invalid_residency(self):
         with self.assertRaisesRegex(ValueError, "residency disabled"):

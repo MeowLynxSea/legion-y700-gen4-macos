@@ -2,7 +2,7 @@
 // Host Metal smoke test for actual asynchronous compute and VM inspection.
 // This is not the Y700 driver's BO backend or a test of the original model.
 #import <Metal/Metal.h>
-#include "ComputePages.h"
+#include "FilePages.h"
 #include <cassert>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -28,8 +28,69 @@ static void externalAliases() {
         const char *reason = "unknown";
         assert(!privatePages(uintptr_t(address), bytes, Phase::Admission, {}, &reason).object);
         assert(!std::strcmp(reason, "external"));
+        assert(!FileView::open(uintptr_t(address), bytes, file, &reason));
     }
     assert(!munmap(first, bytes) && !munmap(other, bytes));
+    fclose(file);
+}
+
+static void fileImports() {
+    FILE *file = std::tmpfile();
+    const uint64_t extent = bytes * 2;
+    assert(file && !ftruncate(fileno(file), extent));
+    auto address = mmap(nullptr, extent, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(file), 0);
+    assert(address != MAP_FAILED);
+    const auto base = uintptr_t(address);
+    const char *why = "unknown";
+    auto first = FileView::open(base, vm_page_size, file, &why);
+    assert(first);
+    // Simulate IOKit's extra object reference for each live BO.
+    auto descriptor = std::make_unique<PageOwner>();
+    assert(descriptor->retain(base, vm_page_size));
+    first->imported();
+    auto next = FileView::open(base, bytes + vm_page_size, file, &why);
+    assert(next && first->group() == next->group());
+    PageOwner second;
+    assert(second.retain(base, bytes + vm_page_size));
+    next->imported();
+    const Identity original = next->identity();
+    assert(next->check(Phase::Release) == original);
+    {
+        Mapping padding(base, vm_page_size, {}, first->group(), base, 256);
+        Mapping input(base, bytes + vm_page_size, original, next->group(), base + 256, bytes);
+        bool dropped = false;
+        assert(input.acquire(false, [](Identity) { return false; }));
+        input.retire([&](Identity) { return next->check(Phase::Release); }, [&] { dropped = true; });
+        assert(dropped);
+        assert(input.acquire(false, [&](Identity id) { return next->check(Phase::Restore) == id; }));
+        { Mapping overlap(base, vm_page_size, {}, first->group(), base + 128, 256); }
+        input.retire([&](Identity) { return next->check(Phase::Release); }, [] { assert(false); });
+    }
+    // A close is not proof of a completed unpin. An outstanding right
+    // must still veto release after the bounded wait expires.
+    Retired retired;
+    auto old = std::move(descriptor);
+    first->detach(retired, [&] { assert(old); });
+    assert(next->check(Phase::Release) == original); // no premature decrement
+    descriptor = std::make_unique<PageOwner>();
+    assert(descriptor->retain(base, vm_page_size));
+    first->imported(); // new import before the old descriptor closes
+    assert(next->check(Phase::Release) == original);
+    for (auto &close : retired) close();
+    bool retried = false;
+    assert(!next->check(Phase::Release, &retried).object && retried);
+    old.reset();
+    assert(first->check(Phase::Release) == first->identity());
+    assert(next->check(Phase::Release) == original);
+    auto other = mmap(nullptr, extent, PROT_READ, MAP_SHARED, fileno(file), 0);
+    assert(other != MAP_FAILED);
+    retried = false;
+    assert(!next->check(Phase::Release, &retried).object && !retried);
+    assert(!munmap(other, extent));
+    assert(!FileView::open(base, bytes, &why, &why)); // second device
+    assert(!next->check(Phase::Release).object);
+    assert(!munmap(address, extent));
+    assert(!next->check(Phase::Restore).object);
     fclose(file);
 }
 
@@ -55,6 +116,7 @@ static void replacedObject() {
 
 int main() {
     externalAliases();
+    fileImports();
     replacedObject();
     @autoreleasepool {
         id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
@@ -94,7 +156,7 @@ int main() {
                 id<MTLBuffer> output[2];
                 id<MTLCommandBuffer> commands[2];
                 for (unsigned j = 0; j < 2; ++j) {
-                    assert(holds[j].bind(&mapping, [&] { return mapping.acquire(false, restore); }, [&] {
+                    assert(holds[j].bind(&mapping, [&] { return mapping.acquire(false, restore); }, [&](Retired &) {
                         mapping.retire([&](Identity id) { return privatePages(base, bytes, Phase::Release, id); }, [&] { buffer = nil; ++drops; });
                     }));
                     output[j] = [gpu newBufferWithLength:bytes options:MTLResourceStorageModeShared];

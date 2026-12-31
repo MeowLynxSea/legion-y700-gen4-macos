@@ -37,10 +37,32 @@ struct Import {
     bool bind(RecordedUses &uses) {
         return uses.bind(&mapping,
             [&] { return mapping.acquire(false, [&](Identity expected) { return restore(expected); }); },
-            [this] { mapping.retire([&](Identity) { return identity; }, [&] { close(); }); });
+            [this](Retired &) { mapping.retire([&](Identity) { return identity; }, [&] { close(); }); });
     }
     ~Import() { if (bo.handle && client.c) close(); }
 };
+
+static void retireBatch() {
+    Mapping views[] = {{4 * MiB, MiB, original}, {5 * MiB, MiB, original}};
+    unsigned detached = 0, closed = 0;
+    RecordedUses uses;
+    for (auto &view : views) {
+        CHECK(uses.bind(&view, [&] { return view.acquire(false, [](Identity) { return false; }); },
+            [&](Retired &retired) {
+                view.retire([](Identity) { return original; }, [&] {
+                    CHECK(!closed);
+                    ++detached;
+                    retired.emplace_back([&] {
+                        CHECK(detached == 2);
+                        ++closed;
+                    });
+                });
+            }));
+    }
+    uses.finish();
+    uses.finish();
+    CHECK(detached == 2 && closed == 2);
+}
 
 static void repeated() {
     Rig rig(4 * MiB, MiB);
@@ -175,7 +197,7 @@ static void concurrent() {
             RecordedUses uses;
             if (!uses.bind(&mapping,
                 [&] { return mapping.acquire(false, [&](Identity) { ++opens; return true; }); },
-                [&] { mapping.retire([](Identity) { return original; }, [&] { ++closes; }); })) ++errors;
+                [&](Retired &) { mapping.retire([](Identity) { return original; }, [&] { ++closes; }); })) ++errors;
             sync.arrive_and_wait();
             if (closes != i) ++errors;
             uses.finish();
@@ -194,7 +216,7 @@ static void raceWithEscape() {
         RecordedUses uses;
         std::atomic<bool> mapped{true}, valid{true};
         auto restore = [&](Identity) { mapped = true; return true; };
-        CHECK(uses.bind(&input, [&] { return input.acquire(false, restore); }, [&] {
+        CHECK(uses.bind(&input, [&] { return input.acquire(false, restore); }, [&](Retired &) {
             input.retire([](Identity) { return original; }, [&] { mapped = false; });
         }));
         std::thread last([&] { uses.finish(); });
@@ -239,6 +261,7 @@ static void resetAndExit() {
 int main(int argc, char **argv) {
     if (argc == 2) return enabled() != (std::strcmp(argv[1], "enabled") == 0);
     CHECK(!enabled());
+    retireBatch();
     repeated();
     repeatedSubmission();
     pressureAndReuse();

@@ -67,7 +67,7 @@ def stage(root, out, isolated=True, reference=False, trial=False, profile_gpu=Fa
         )
         if profile_gpu:
             files += ("runtime/IR3Stats.h", "runtime/GPUProfile.h")
-            for header in ("AllocationProfile.h", "GpuAllocationProbe.h", "ComputePages.h", "ComputeResidency.h"):
+            for header in ("AllocationProfile.h", "GpuAllocationProbe.h", "ComputePages.h", "ComputeResidency.h", "FilePages.h"):
                 shutil.copyfile(HERE / header, metal / header)
             # Compile the pinned call boundary into the profile before linking
             # libadreno.a. Its original kernel.cc.o is then not extracted.

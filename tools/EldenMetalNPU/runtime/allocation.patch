@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 --- a/driver/Buffer.h
 +++ b/driver/Buffer.h
-@@ -21,6 +21,7 @@
-     BindingAddress _address;
+@@ -22,6 +22,7 @@
      std::unique_ptr<elden::residency::Mapping> _mapping;
      std::unique_ptr<elden::residency::PageOwner> _pages;
+     std::unique_ptr<elden::residency::FileView> _file;
 +    uint64_t _previousMapping;  // only compared locally; never logged
      NSUInteger _length;
      VkDeviceSize _memoryOffset;                        // of its first byte in the VkDeviceMemory
@@ -44,18 +44,27 @@
          logRefusal([NSString stringWithFormat:@"a buffer over %lu bytes, storage mode %lu", length, storage]);
          return nil;
      }
-@@ -61,6 +67,9 @@
+@@ -68,6 +74,9 @@
              }
          }
      }
 +    if (profile && length >= (1u<<20) && elden::allocation::enabled())
 +        fprintf(stderr, "GPURESIDENT admission=%s bytes=%lu\n",
-+                !isTracked(options) ? "untracked" : identity.object ? "candidate" : reason, length);
++                !isTracked(options) ? "untracked" : file ? "file" : identity.object ? "candidate" : reason, length);
      AdrenoMemory *memory = [AdrenoMemory importBytes:bytes
                                                length:length
                                               tracked:isTracked(options)
-@@ -90,13 +99,19 @@
-                 elden::residency::privatePages(base, a.bytes, elden::residency::Phase::Restore, expected) == expected;
+@@ -91,6 +100,8 @@
+ // new GPU address only after validating the VM object on both sides of import.
+ - (bool)acquireMapping:(bool)permanent {
+     if (!_mapping) return true;
++    if (permanent && elden::allocation::enabled())
++        fprintf(stderr, "GPURESIDENT event=persistent\n");
+     return _mapping->acquire(permanent, [self](elden::residency::Identity expected) {
+         auto &a = self->_memory->_allocation;
+         const auto base = uintptr_t(a.contents) - a.offset;
+@@ -101,13 +112,19 @@
+                     elden::residency::privatePages(base, a.bytes, elden::residency::Phase::Restore, expected)) == expected;
          };
          adreno::Allocation fresh{};
 +        elden::allocation::Request trace("remap", self->_length, vm_page_size);
@@ -75,7 +84,7 @@
              adreno::free(gpu, fresh);
              elden::residency::stopped.store(true);
              return false;
-@@ -104,6 +119,7 @@
+@@ -116,6 +133,7 @@
          a.memory = fresh.memory;
          a.address = fresh.address + a.offset;
          self->_address.value = a.address;
@@ -83,12 +92,26 @@
          return true;
      });
  }
-@@ -113,7 +129,9 @@
+@@ -123,12 +141,22 @@
+     auto &a = _memory->_allocation;
+     _mapping->retire([&](elden::residency::Identity expected) {
          if (adreno::lost(_device->_gpu)) return elden::residency::Identity{};
+-        if (_file) return _file->check(elden::residency::Phase::Release);
++        if (_file) {
++            bool retried = false;
++            const auto current = _file->check(elden::residency::Phase::Release, &retried);
++            if (retried && elden::allocation::enabled())
++                fprintf(stderr, "GPURESIDENT event=file_retry\n");
++            if (current != expected && elden::allocation::enabled())
++                fprintf(stderr, "GPURESIDENT event=file_hold\n");
++            return current;
++        }
          return elden::residency::privatePages(uintptr_t(a.contents) - a.offset, a.bytes, elden::residency::Phase::Release, expected);
      }, [&] {
+         if (_file) {
+             _file->detach(retired, [gpu = _device->_gpu, old = a] { adreno::free(gpu, old); });
+         } else adreno::free(_device->_gpu, a);
 +        _previousMapping = a.address;
-         adreno::free(_device->_gpu, a);
 +        elden::allocation::Request("unmap", _length, vm_page_size).finish(true, "release", _device->_gpu->limits.workingSetBytes);
          a.memory = VK_NULL_HANDLE;
          a.address = _address.value = 0;
@@ -195,6 +218,45 @@
      using namespace elden::compute;
      // An indirect region may be filled by another command. Imageblocks,
      // dynamic strides and tile data must keep their original dispatch.
+--- a/driver/ResidencySet.mm
++++ b/driver/ResidencySet.mm
+@@ -1,5 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #import "ResidencySet.h"
++#import "Buffer.h"
++#include "AllocationProfile.h"
+
+ @implementation AdrenoResidencySet {
+     AdrenoDevice *__unsafe_unretained _device;
+@@ -20,6 +22,9 @@
+ - (id<MTLDevice>)device { return _device; }
+
+ - (void)addAllocation:(id<MTLAllocation>)allocation {
++    if (elden::allocation::enabled() && [(id)allocation isKindOfClass:AdrenoBuffer.class] &&
++        ((AdrenoBuffer *)allocation)->_address.owner)
++        fprintf(stderr, "GPURESIDENT event=member\n");
+     @synchronized(self) { [_wanted addObject:allocation]; }
+ }
+ - (void)addAllocations:(const id<MTLAllocation> __unsafe_unretained [])allocations count:(NSUInteger)count {
+@@ -68,8 +73,16 @@
+     }
+ }
+
+-- (void)requestResidency {}
+-- (void)endResidency {}
++// Preserve both upstream hints. Neither conveys an address or encodes
++// an access. Actual address consumers are guarded at the buffer.
++- (void)requestResidency {
++    if (elden::residency::enabled() && elden::allocation::enabled())
++        fprintf(stderr, "GPURESIDENT event=requested\n");
++}
++- (void)endResidency {
++    if (elden::residency::enabled() && elden::allocation::enabled())
++        fprintf(stderr, "GPURESIDENT event=ended\n");
++}
+
+ - (void)forEachSurface:(NS_NOESCAPE void (^)(AdrenoMemory *memory))visit {
+     @synchronized(self) {
 --- a/backend/kernel.cc
 +++ b/backend/kernel.cc
 @@ -1,4 +1,5 @@

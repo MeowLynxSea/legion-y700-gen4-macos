@@ -6,11 +6,20 @@
 #include <atomic>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <cstring>
 
-int main(int argc, char **) {
+int main(int argc, char **argv) {
     const bool callback = argc == 1;
+    const bool file = !callback && std::strcmp(argv[1], "nil");
+    const bool alias = file && !std::strcmp(argv[1], "alias");
+    const bool requested = file && !std::strcmp(argv[1], "request");
+    const bool indirect = file && !std::strcmp(argv[1], "indirect");
+    FILE *storage = nullptr;
     mach_vm_address_t allocation = 0;
     constexpr size_t bytes = 1 << 20, words = bytes / sizeof(uint32_t);
+    const size_t capacity = bytes + vm_page_size;
     std::atomic<unsigned> callbacks{};
     @autoreleasepool {
         id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
@@ -26,10 +35,25 @@ int main(int argc, char **) {
         assert(pipeline && !error);
         id<MTLCommandQueue> queues[] = {[gpu newCommandQueue], [gpu newCommandQueue]};
         mach_vm_address_t address = 0;
-        assert(mach_vm_allocate(mach_task_self(), &address, bytes, VM_FLAGS_ANYWHERE) == KERN_SUCCESS);
+        if (file) {
+            storage = tmpfile();
+            assert(storage && !ftruncate(fileno(storage), capacity));
+            address = uintptr_t(mmap(nullptr, capacity, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(storage), 0));
+            assert(address != uintptr_t(MAP_FAILED));
+        } else {
+            assert(mach_vm_allocate(mach_task_self(), &address, bytes, VM_FLAGS_ANYWHERE) == KERN_SUCCESS);
+        }
         allocation = address;
-        auto data = reinterpret_cast<void *>(address);
+        auto data = reinterpret_cast<void *>(address + (file ? 256 : 0));
         for (unsigned i = 0; i < words; ++i) static_cast<uint32_t *>(data)[i] = i + 37;
+        // The first import is tiny. The next starts on the same CPU page
+        // but shares no bytes unless the alias test explicitly asks for it.
+        __attribute__((objc_precise_lifetime)) id<MTLBuffer> small = nil;
+        if (file) {
+            small = [gpu newBufferWithBytesNoCopy:reinterpret_cast<void *>(address)
+                length:alias ? 512 : 256 options:MTLResourceStorageModeShared deallocator:nil];
+            assert(small);
+        }
         auto *count = &callbacks;
         void (^cleanup)(void *, NSUInteger) = ^(void *p, NSUInteger n) {
             assert(n == bytes && p == data);
@@ -40,10 +64,28 @@ int main(int argc, char **) {
         id<MTLBuffer> input = [gpu newBufferWithBytesNoCopy:data length:bytes options:MTLResourceStorageModeShared
             deallocator:cleanup];
         assert(input);
+        id<MTLResidencySet> held = nil;
+        if (@available(macOS 15.0, *)) {
+            if (file) {
+                auto set = [gpu newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+                assert(set && !error);
+                [set addAllocation:input];
+                [set commit];
+                if (requested) {
+                    [set requestResidency];
+                    [set endResidency]; // no compute binding yet
+                    [set requestResidency];
+                    [set requestResidency];
+                    [set commit];
+                    held = set;
+                }
+            }
+        } else assert(!requested);
         @autoreleasepool {
             auto abandoned = [queues[0] commandBuffer];
             auto encoder = [abandoned computeCommandEncoder];
             [encoder setBuffer:input offset:0 atIndex:0];
+            if (indirect) [encoder useResource:input usage:MTLResourceUsageRead];
             [encoder endEncoding];
             // No commit. The lease must retire when the recording dies.
         }
@@ -64,6 +106,10 @@ int main(int argc, char **) {
                     [encoder dispatchThreads:MTLSizeMake(words,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
                     [encoder endEncoding];
                 }
+                if (@available(macOS 15.0, *)) {
+                    // Both unsubmitted recordings must outlive the request.
+                    if (round == 3) [held endResidency];
+                }
                 [commands[1] commit];
                 if (round % 2) [commands[0] commit];
                 for (int j = 1; j >= 0; --j) {
@@ -78,7 +124,10 @@ int main(int argc, char **) {
             }
         }
     }
-    if (!callback) assert(mach_vm_deallocate(mach_task_self(), allocation, bytes) == KERN_SUCCESS);
+    if (file) {
+        assert(!munmap(reinterpret_cast<void *>(allocation), capacity));
+        fclose(storage);
+    } else if (!callback) assert(mach_vm_deallocate(mach_task_self(), allocation, bytes) == KERN_SUCCESS);
     assert(callbacks == unsigned(callback));
     printf("device: 20/20 outputs match, exposed address stable, callbacks=%u\n", callbacks.load());
 }
