@@ -153,7 +153,11 @@ int main(int argc,char **argv) {
             }
             printf("PASS grid round=%d elements=%u tensors=3 sum=ok\n",round,n*m);
             if (reuse) printf("REUSE round=%d ms=%.5f\n",round,elapsed);
-            if (step) fflush(stdout);
+            if (step) {
+                printf("FAMILY round=%d apple7=%u threads=%lu\n",round,unsigned([gpu supportsFamily:MTLGPUFamilyApple7]),
+                       (unsigned long)gpu.maxThreadsPerThreadgroup.width);
+                fflush(stdout);
+            }
             if (bench && round>=2) printf("GRID round=%d ms=%.5f\n",round,elapsed);
         }
     }

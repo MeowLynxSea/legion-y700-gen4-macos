@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp/residency" "$tmp/air" "$tmp/check" "$tmp/contract" "$tmp/wave" "$tmp/store" "$tmp/adreno" "$tmp/submission" "$tmp/trace" "$tmp/panel.metal"; rmdir "$tmp"' EXIT
+trap 'rm -f "$tmp/accuracy" "$tmp/fallback" "$tmp/layouts" "$tmp/residency" "$tmp/air" "$tmp/check" "$tmp/contract" "$tmp/wave" "$tmp/store" "$tmp/adreno" "$tmp/submission" "$tmp/trace" "$tmp/panel.metal"; rmdir "$tmp"' EXIT
 xcrun clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
     -fno-sanitize-recover=all test_panels.cpp -o "$tmp/check"
 "$tmp/check"
@@ -31,9 +31,21 @@ if [[ "${1:-}" == --metal ]]; then
     xcrun clang++ -std=c++17 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror -fobjc-arc test_adreno.mm \
         -o "$tmp/adreno" -framework Metal -framework Foundation
     "$tmp/adreno"
+    xcrun clang++ -std=c++17 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror -fobjc-arc \
+        -DELDEN_MATRIX_AUDIT=1 test_adreno.mm -o "$tmp/adreno" -framework Metal -framework Foundation
+    "$tmp/adreno"
     xcrun clang++ -std=c++20 -fobjc-arc -Wall -Wextra -Werror -O1 -DELDEN_ISOLATED_COMPARE \
         -DELDEN_GPU_PROFILE test_residency_metal.mm -framework Foundation -framework Metal -o "$tmp/residency"
     "$tmp/residency"
+    flags=(-std=c++17 -O3 -Wall -Wextra -Werror -fobjc-arc -framework Metal -framework Foundation -framework MetalPerformanceShaders)
+    xcrun clang++ "${flags[@]}" MPSLayouts.mm -o "$tmp/layouts"
+    "$tmp/layouts" 1
+    xcrun clang++ "${flags[@]}" test_matrix_fallback.mm -o "$tmp/fallback"
+    "$tmp/fallback"
+    xcrun clang++ "${flags[@]}" test_matrix_accuracy.mm -o "$tmp/accuracy"
+    # Replay and tile consistency only. The strict audit has its own exit
+    # status and must continue to fail if any reference gate is missed.
+    "$tmp/accuracy" --steps
 fi
 
 # Optional host AIR end-to-end test. Pass the matching pinned source,

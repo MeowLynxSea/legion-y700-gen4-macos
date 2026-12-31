@@ -189,9 +189,9 @@
  #import "Device.h"
  #ifdef ELDEN_NPU_RELEASE
  #include "elden/runtime/Unified.h"
-@@ -114,6 +115,9 @@
+@@ -111,6 +112,9 @@
+             unsigned(elden::compute::mode()));
  #endif
-                          self.limits->maxTotalComputeThreadsPerThreadgroup>=1024;
  #ifdef ELDEN_GPU_PROFILE
 +    if (elden::allocation::enabled())
 +        fprintf(stderr,"GPUALLOC_CONFIG residency=%u original=%u gpu_only=1\n",

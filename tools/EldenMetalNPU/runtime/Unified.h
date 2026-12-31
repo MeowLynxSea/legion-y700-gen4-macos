@@ -30,22 +30,29 @@ inline bool profileEligible(bool matrix) {
 #endif
 }
 
-// A single-device compute profile. The experimental capabilities never apply
-// to the compositor, or to an application that didn't select the trial.
+// The compute build fixes the device profile before any grid is submitted.
+// Only routing depends on the live listener. Do not query it at device open.
+constexpr bool apple7(uint64_t maxThreads) { return maxThreads>=1024; }
 enum class Mode { Default, GPU, Audit, Serial, Fixed, Parallel };
+template<class Ready> Mode route(bool permitted,Ready ready) {
+    if (!permitted) return Mode::GPU;
+    return ready() ? Mode::Parallel : Mode::Default;
+}
 inline Mode mode() {
 #ifdef ELDEN_GPU_PROFILE
     return Mode::GPU;
-#elif defined(ELDEN_ISOLATED_COMPARE)
-    static const bool gpuOnly=std::getenv("TEST_GPU_ONLY")!=nullptr;
-    if (gpuOnly) return Mode::GPU;
+#elif defined(ELDEN_NPU_RELEASE)
+#ifdef ELDEN_ISOLATED_COMPARE
+    static const bool permitted=std::getenv("TEST_GPU_ONLY")==nullptr;
+#else
+    constexpr bool permitted=true;
 #endif
-#ifdef ELDEN_NPU_RELEASE
     // A root-owned listener is published only after a real queue self-test.
     // Never cache the setting for the lifetime of a Metal device.
-    struct stat st{};
-    return !lstat(socketPath,&st) && S_ISSOCK(st.st_mode) && !st.st_uid
-        ? Mode::Parallel : Mode::Default;
+    return route(permitted,[] {
+        struct stat st{};
+        return !lstat(socketPath,&st) && S_ISSOCK(st.st_mode) && !st.st_uid;
+    });
 #else
     static const Mode selected=[] {
         const char *v=std::getenv("ELDEN_COMPUTE_PROFILE");

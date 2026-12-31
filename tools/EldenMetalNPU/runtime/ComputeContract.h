@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -44,6 +45,39 @@ struct Plan {
 };
 
 enum class Tile { Automatic, Block32, Block64 };
+
+struct Decision {
+    Plan plan;
+#ifdef ELDEN_GPU_PROFILE
+    uint64_t qualification=0;
+#endif
+    std::atomic<int> state{0}; // 0 untested, 1 pending, 3 finishing, 2 faster, -1 declined
+    Tile tile=Tile::Automatic; // Published once by the transition to state 2.
+    // Geometry and a single agreeing output cannot prove the K reduction
+    // order or the intermediate rounding of subsequent matrix products.
+    bool begin(bool diagnostics) {
+        if (matrix && !diagnostics) return false;
+        int fresh=0;
+        return state.compare_exchange_strong(fresh,1);
+    }
+    bool finish(unsigned winner,Tile chosen) {
+        int pending=1;
+        if (!state.compare_exchange_strong(pending,3)) return false;
+        const bool publish=winner && !matrix;
+        if (publish) tile=chosen;
+        state.store(publish ? 2 : -1);
+        return publish;
+    }
+    void cancel() {
+        int pending=1;
+        state.compare_exchange_strong(pending,0);
+    }
+    bool matrix=false;
+    bool matches(const Plan &p) const {
+        return plan.x==p.x && plan.y==p.y && plan.z==p.z && plan.k==p.k && plan.epsilon==p.epsilon &&
+               plan.pitch==p.pitch && plan.transposeLeft==p.transposeLeft;
+    }
+};
 
 // A complete probe owns two snapshots, plus an optional third for the
 // smaller tile. Limit both the total output across batches and trial work.

@@ -110,6 +110,17 @@ struct Test {
         assert(batch.finish());
         [cmd waitUntilCompleted];
         assert(cmd.status==MTLCommandBufferStatusCompleted);
+        if (matrices) {
+            // Real compiler contract and GPU snapshots, synthetic timing win.
+            // Neither a valid plan nor a profitable probe proves future inputs.
+            Decision decision;
+            decision.plan=plan;
+            decision.matrix=true;
+            assert(!decision.begin(false) && decision.begin(true));
+            const uint64_t ticks[]={1,101,110,160};
+            auto winner=selectCandidate(resources[3].contents,out.contents,nullptr,c.unit,plan.elements[3],ticks);
+            assert(winner && !decision.finish(winner,Tile::Automatic) && decision.state==-1);
+        }
         if (!agrees(resources[3].contents,out.contents,c.unit,plan.elements[3])) {
             fprintf(stderr,"mismatch op=%u unit=%u strided=%u matrix=%u\n",unsigned(c.op),c.unit,c.strided,c.matrix);
             abort();
@@ -214,7 +225,7 @@ int main() {
                 "o[(g.z*d.rows+g.y)*d.cols+g.x]=REAL(v);");
             t.check(spatial,Op::Spatial);
             t.check([spatial stringByReplacingOccurrencesOfString:@"g.x+j-1" withString:@"g.x+j"],Op::None);
-            t.check([type stringByAppendingString:elden::gpu::kernels],Op::None,true,false,21);
+            t.check(elden::gpu::librarySource([type containsString:@"half"]),Op::None,true,false,21);
         }
         printf("AIR accepted=%u rejected=%u (including native kernels)\n",t.accepted,t.rejected);
     }

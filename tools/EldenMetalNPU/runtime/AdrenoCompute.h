@@ -15,6 +15,15 @@ struct Shape {
     uint32_t first=0,count=0,pitch=0;
 };
 
+// Numerical trials only. Leave the stage executor and release unchanged.
+inline NSString *librarySource(bool fp16) {
+    NSString *type=fp16 ? @"#define REAL half\n" : @"#define REAL float\n";
+#if defined(ELDEN_GPU_PROFILE) || defined(ELDEN_MATRIX_AUDIT)
+    if (fp16) type=[type stringByAppendingString:@"#define COMPENSATE_HALF 1\n"];
+#endif
+    return [type stringByAppendingString:kernels];
+}
+
 // One device, two storage types. Never compile in the command submission
 // loop after warm-up. A failed pipeline leaves the original graph usable.
 class Pipelines {
@@ -33,8 +42,7 @@ public:
         if (!lib) {
             auto opts=[MTLCompileOptions new];
             opts.mathMode=MTLMathModeSafe;
-            NSString *type=fp16 ? @"#define REAL half\n" : @"#define REAL float\n";
-            lib=[metal newLibraryWithSource:[type stringByAppendingString:kernels] options:opts error:&err];
+            lib=[metal newLibraryWithSource:librarySource(fp16) options:opts error:&err];
         }
         auto fn=[lib newFunctionWithName:name];
         Pipeline p=fn ? [metal newComputePipelineStateWithFunction:fn error:&err] : nil;

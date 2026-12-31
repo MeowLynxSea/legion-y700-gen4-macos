@@ -263,8 +263,8 @@
      // A client may keep the command buffer long after; what it used is free from here on.
      hazards.forEach([](AdrenoMemory *memory, bool) { if (memory->_surface) IOSurfaceDecrementUseCount(memory->_surface); });
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
-+    for (auto check:nativeChecks) check(ran && !_failure);
-+    nativeChecks.clear();
++    auto checks=std::exchange(nativeChecks,{});
++    for (auto check:checks) check(ran && !_failure);
 +    nativeArguments.reset();
 +    nativeBytes=0;
 +#endif
@@ -376,8 +376,8 @@
 +    const auto profile=eligible && profileEligible(matrix) ? mode() : Mode::Default;
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +#ifdef ELDEN_NPU_RELEASE
-+    // A process which already chose the experimental kernels retains
-+    // their GPU vector lowering if NPU routing is switched off mid-run.
++    // A fixed family does not qualify a replacement. Recheck routing
++    // only for a potential candidate, not every unrelated dispatch.
 +    const bool vectors=_recording.device->_experimentalCompute;
 +#else
 +    const bool vectors=profile!=Mode::Default;
@@ -430,7 +430,7 @@
 +#endif
 +        return;
 +    }
-+    if (vectors && eligible && _arguments->vectorAddress &&
++    if (vectors && eligible && _arguments->vectorAddress && mode()!=Mode::Default &&
 +        vectorProduct(_recording,_bound,*_arguments,dispatch)) {
 +#ifdef ELDEN_GPU_PROFILE
 +        if (sampleRate()) ++_recording.gpuProfile.redirected;
@@ -892,7 +892,7 @@
  #import "ArgumentBuffer.h"
  #import "Buffer.h"
  #import "CounterSamples.h"
-@@ -98,7 +101,22 @@
+@@ -98,7 +101,19 @@
 
  - (instancetype)initWithAccelerator:(io_service_t)accelerator {
      if (!(self = [super init]) || !(_gpu = adreno::open(accelerator)) || !(_queue = adreno::makeQueue(_gpu))) return nil;
@@ -900,14 +900,11 @@
 +    if (!self.limits->maxTotalComputeThreadsPerThreadgroup) [self initLimits];
      if (!(_compiler = [self newCompilerWithFlags:shader::serviceFlags])) return nil;
 +#ifdef ELDEN_NPU_RELEASE
-+    // Keep capabilities stable across the device lifetime. Only devices
-+    // opened during an opt-in session can select the experimental kernels.
-+    // Routing itself still checks the live switch at each candidate grid.
-+    _experimentalCompute=
-+#ifndef ELDEN_ISOLATED_COMPARE
-+                         elden::compute::mode()==elden::compute::Mode::Parallel &&
++    _experimentalCompute=elden::compute::apple7(self.limits->maxTotalComputeThreadsPerThreadgroup);
++#if defined(ELDEN_ISOLATED_COMPARE) && !defined(ELDEN_GPU_PROFILE)
++    fprintf(stderr,"COMPUTE apple7=%u route=%u\n",unsigned([self supportsFamily:MTLGPUFamilyApple7]),
++            unsigned(elden::compute::mode()));
 +#endif
-+                         self.limits->maxTotalComputeThreadsPerThreadgroup>=1024;
 +#ifdef ELDEN_GPU_PROFILE
 +    fprintf(stderr,"GPUPROFILE apple7=%u rate=%u\n",unsigned([self supportsFamily:MTLGPUFamilyApple7]),elden::compute::sampleRate());
 +#endif

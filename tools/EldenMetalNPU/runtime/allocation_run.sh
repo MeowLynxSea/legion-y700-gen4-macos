@@ -7,7 +7,7 @@ set -euo pipefail
 umask 077
 ulimit -c 0
 export LC_ALL=C
-[[ $# == 2 || ( $# == 3 && $3 == --heap-pair ) ]] || { echo 'usage: bash allocation_run.sh MODEL_DIR NEW_RESULTS [--heap-pair]' >&2; exit 64; }
+[[ $# == 2 || ( $# == 3 && ( $3 == --heap-pair || $3 == --matrix-pair ) ) ]] || { echo 'usage: bash allocation_run.sh MODEL_DIR NEW_RESULTS [--heap-pair|--matrix-pair]' >&2; exit 64; }
 model=$(cd "$1" && pwd)
 owner=$(stat -f %u "$model/wai")
 [[ $owner != 0 && ( $EUID == 0 || $EUID == "$owner" ) ]] || exit 77
@@ -48,9 +48,18 @@ idle() {
     ioreg -rc IOHIDSystem | awk '/"HIDIdleTime" = [0-9]+$/ {n++; if ($NF < 180000000000) busy=1}
                                 END {exit (!n || busy)}'
 }
+steps=1
+rate=0
 baseline=
 order=(a1 b1 b2 a2)
 if [[ ${3:-} == --heap-pair ]]; then order=(b1 b2); fi
+# Both arms keep identical heap and residency settings. Only the second
+# enters compute qualification. Record every routed grid without its inputs.
+if [[ ${3:-} == --matrix-pair ]]; then
+    order=(original fallback)
+    steps=15
+    rate=1
+fi
 for name in "${order[@]}"; do
     idle || stop busy
     if pgrep -x wai >/dev/null || ! npu_off; then exit 75; fi
@@ -71,22 +80,29 @@ for name in "${order[@]}"; do
     idle && ! pgrep -x wai >/dev/null && npu_off || stop busy
     run=(/usr/bin/time -p env)
     if [[ $EUID == 0 ]]; then run=(sudo -n -Hu "#$owner" "${run[@]}"); fi
-    flags=(ELDEN_PROFILE_RATE=0 ELDEN_PROFILE_ALLOC=1 ELDEN_PROFILE_ORIGINAL=1 ELDEN_NATIVE_CONTROL=1)
-    if [[ ${3:-} == --heap-pair ]]; then flags+=(ELDEN_PROFILE_HEAP_TABLES=1); fi
+    flags=(-u ELDEN_PROFILE_ORIGINAL -u ELDEN_NATIVE_CONTROL -u ELDEN_PROFILE_NATIVE -u ELDEN_PROFILE_TILED
+           ELDEN_PROFILE_RATE=$rate ELDEN_PROFILE_ALLOC=1)
+    original=1
+    if [[ $name == fallback ]]; then original=0; else flags+=(ELDEN_PROFILE_ORIGINAL=1 ELDEN_NATIVE_CONTROL=1); fi
+    if [[ $steps == 15 || ${3:-} == --heap-pair ]]; then flags+=(ELDEN_PROFILE_HEAP_TABLES=1); fi
     mode=0
-    if [[ $name == b* ]]; then flags+=(ELDEN_PROFILE_RESIDENCY=1); mode=1; fi
+    if [[ $steps == 15 || $name == b* ]]; then flags+=(ELDEN_PROFILE_RESIDENCY=1); mode=1; fi
     sample >"$mon"
     grep -q '^lost 0 recoveries 0 ' "$mon" && grep -q 'faults 0$' "$mon" || exit 75
     if unsafe; then stop counters; fi
     (
         cd "$dir"
         set +e
-        "${run[@]}" DYLD_INSERT_LIBRARIES="$lab/select.dylib" "${flags[@]}" ./wai 1 2>&1 |
+        "${run[@]}" "${flags[@]}" DYLD_INSERT_LIBRARIES="$lab/select.dylib" ./wai "$steps" 2>&1 |
             awk '/^GPUTABLES / || /^GPURESIDENT / || /^GPUALLOC(_CONFIG)? / || /^GPUPROFILE / || /^real [0-9.]+$/ {print}
                  /^TEST Metal driver: ExperimentAdrenoDevice / {print "ISOLATED"}
                  $3=="steps," && $4=="seed" && $6=="CFG" {print "INPUT", $2,$5,$7}
-                 /Step 1\/1 UNet 1 OK/ {print "UNET1_OK"}
-                 /Step 1\/1 UNet 2 OK/ {print "UNET2_OK"}
+                 /^GPUCB |^NATIVEJOB |^NATIVE / {print}
+                 $2=="Step" && $4=="UNet" && $6=="OK" {
+                     if ($3=="1/1") print "UNET" $5 "_OK"
+                     else print "UNET" $5 "_OK", $3, $1
+                     fflush()
+                 }
                  $2=="Saved" {print "SAVED", $1}'
         result=("${PIPESTATUS[@]}")
         [[ ${result[1]} == 0 ]] || exit 74
@@ -118,15 +134,22 @@ for name in "${order[@]}"; do
     sleep 3
     sample >>"$mon"
     npu_off
-    grep -qx "GPUALLOC_CONFIG residency=$mode original=1 gpu_only=1" "$log"
-    grep -qx 'GPUPROFILE apple7=1 rate=0' "$log"
+    grep -qx "GPUALLOC_CONFIG residency=$mode original=$original gpu_only=1" "$log"
+    grep -qx "GPUPROFILE apple7=1 rate=$rate" "$log"
     grep -qx ISOLATED "$log"
-    grep -Fqx 'INPUT 1 70017, 5.5,' "$log"
+    grep -Fqx "INPUT $steps 70017, 5.5," "$log"
     if unsafe; then stop counters; fi
     if grep -Eq '^GPURESIDENT state=stopped|kind=remap .* ok=0' "$log"; then stop remap; fi
-    if [[ ${3:-} == --heap-pair ]] && ! grep -qx 'RESULT=0' "$log"; then stop heap_failure; fi
+    if [[ $steps == 15 || ${3:-} == --heap-pair ]] && ! grep -qx 'RESULT=0' "$log"; then stop heap_failure; fi
     if grep -qx 'RESULT=0' "$log"; then
-        grep -qx UNET2_OK "$log" && grep -q '^SAVED ' "$log" || stop incomplete
+        awk -v n="$steps" '/^UNET/ {
+            if ($1!="UNET" (i%2+1) "_OK" || (n>1 && $2!=(int(i/2)+1) "/" n)) exit 1
+            ++i
+        } END {if (i!=2*n) exit 1}' "$log" && grep -q '^SAVED ' "$log" || stop incomplete
+        if [[ $name == fallback ]]; then
+            grep -q '^GPUCB .*seen=[1-9]' "$log" || stop missing_trace
+            if grep -Eq '^GPUCB .*(redirected=[1-9]|ok=0)|^NATIVEJOB .*used=[1-9]' "$log"; then stop unexpected_route; fi
+        fi
         for key in LATENT PNG; do
             [[ $(grep -Ec "^${key}_SHA256=[a-f0-9]{64}$" "$log") == 1 ]] || stop missing_output
         done

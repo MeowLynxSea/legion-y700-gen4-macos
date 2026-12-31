@@ -186,6 +186,28 @@ kernel void applyRows(constant Shape &p [[buffer(0)]],device const REAL *x [[buf
     }
 }
 
+#ifdef COMPENSATE_HALF
+// A half product is exact in float. TwoSum recovers the low part lost
+// at each addition. Do not feed that correction back into the high part:
+// the latter must still propagate a lone infinity as infinity.
+inline void accumulateProduct(float x,float4 y,thread float4 &hi,thread float4 &lo) {
+    float4 term=x*y, sum=hi+term;
+    float4 v=sum-hi;
+    lo+=(hi-(sum-v))+(term-v);
+    hi=sum;
+}
+inline float4 corrected(float4 hi,float4 lo) {
+    // Avoid a double rounding at a half midpoint. If the float sum is
+    // inexact and even, take the adjacent odd float toward the residual.
+    float4 sum=hi+lo, v=sum-hi;
+    float4 err=(hi-(sum-v))+(lo-v);
+    uint4 bits=as_type<uint4>(sum);
+    uint4 delta=select(uint4(-1),uint4(1),(sum<0)==(err<0));
+    uint4 odd=select(bits,bits+delta,((bits&1u)==0u)&(err!=0));
+    return select(hi,as_type<float4>(odd),isfinite(hi));
+}
+#endif
+
 // Each lane owns 4x4 results. A full 64x64 tile doubles reuse per
 // K-slab over 32x32 with the same register block per lane.
 // K-major scratch on B lets both NN and NT use the same inner loop.
@@ -202,6 +224,9 @@ inline void multiply(constant Shape &p,device const REAL *a,device const REAL *b
     b+=block.z*(tn ? p.k : p.pitch)*p.n;
     out+=block.z*p.m*p.n;
     float4 s0=0,s1=0,s2=0,s3=0;
+#ifdef COMPENSATE_HALF
+    float4 e0=0,e1=0,e2=0,e3=0;
+#endif
     for (uint base=0;base<p.k;base+=8) {
         if (base) threadgroup_barrier(mem_flags::mem_threadgroup);
         if (full) {
@@ -237,12 +262,23 @@ inline void multiply(constant Shape &p,device const REAL *a,device const REAL *b
         for (uint k=0;k<8;k++) {
             uint i=k*tile+col;
             float4 v=float4(right[i],right[i+1],right[i+2],right[i+3]);
+#ifdef COMPENSATE_HALF
+            accumulateProduct(float(left[row*8+k]),v,s0,e0);
+            accumulateProduct(float(left[(row+step)*8+k]),v,s1,e1);
+            accumulateProduct(float(left[(row+2*step)*8+k]),v,s2,e2);
+            accumulateProduct(float(left[(row+3*step)*8+k]),v,s3,e3);
+#else
             s0=fma(float(left[row*8+k]),v,s0);
             s1=fma(float(left[(row+1*step)*8+k]),v,s1);
             s2=fma(float(left[(row+2*step)*8+k]),v,s2);
             s3=fma(float(left[(row+3*step)*8+k]),v,s3);
+#endif
         }
     }
+#ifdef COMPENSATE_HALF
+    s0=corrected(s0,e0); s1=corrected(s1,e1);
+    s2=corrected(s2,e2); s3=corrected(s3,e3);
+#endif
     if (biased && p.first==1) {
         uint y=r+row;
         if (y<p.m) s0+=float(bias[y]);

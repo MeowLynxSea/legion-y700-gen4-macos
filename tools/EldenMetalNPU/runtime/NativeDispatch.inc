@@ -6,27 +6,12 @@
 #include <memory>
 
 namespace elden::native {
-struct Decision {
-    Plan plan;
-#ifdef ELDEN_GPU_PROFILE
-    uint64_t qualification=0;
-#endif
-    std::atomic<int> state{0}; // 0 untested, 1 pending, 2 faster, -1 declined
-    Tile tile=Tile::Automatic; // Published once by the transition to state 2.
-    bool matches(const Plan &p) const {
-        return plan.x==p.x && plan.y==p.y && plan.z==p.z && plan.k==p.k && plan.epsilon==p.epsilon &&
-               plan.pitch==p.pitch && plan.transposeLeft==p.transposeLeft;
-    }
-};
 // An encoded command buffer can be discarded without ever reaching
 // Recording::finish. Release its pending decision on block destruction.
 struct ProbeLifetime {
     std::shared_ptr<Decision> decision;
     explicit ProbeLifetime(const std::shared_ptr<Decision> &d):decision(d) {}
-    ~ProbeLifetime() {
-        int pending=1;
-        decision->state.compare_exchange_strong(pending,0);
-    }
+    ~ProbeLifetime() { decision->cancel(); }
 };
 struct Cache {
     gpu::Pipelines pipelines;
@@ -190,6 +175,13 @@ static bool dispatch(Recording &rec,AdrenoComputePipeline *pipeline,const StageA
     }
     const bool largeMatrix=matrixTrial(c.op,c.unit,p);
     if (seen!=u.buffers || v[3].length>((largeMatrix ? 64u : 32u)<<20)) return false;
+    const bool matrix=c.op==Op::NN || c.op==Op::NT;
+#ifdef ELDEN_GPU_PROFILE
+    const bool diagnostics=compute::sampleRate()!=0;
+#else
+    constexpr bool diagnostics=false;
+#endif
+    if (matrix && !diagnostics) return false;
     std::shared_ptr<Cache> cache;
     std::shared_ptr<Decision> decision;
     @synchronized(pipeline) {
@@ -200,6 +192,7 @@ static bool dispatch(Recording &rec,AdrenoComputePipeline *pipeline,const StageA
             if (cache->decisions.size()>=8) return false;
             decision=std::make_shared<Decision>();
             decision->plan=p;
+            decision->matrix=matrix;
             cache->decisions.push_back(decision);
         }
     }
@@ -217,8 +210,8 @@ static bool dispatch(Recording &rec,AdrenoComputePipeline *pipeline,const StageA
     int state=decision->state.load();
     bool probe=state==0;
     if (probe) {
-        if (rec.nativeChecks.size()>=4 || !decision->state.compare_exchange_strong(state,1)) return false;
-    } else if (state!=2) return false;
+        if (rec.nativeChecks.size()>=4 || !decision->begin(diagnostics)) return false;
+    } else if (matrix || state!=2) return false;
     Encoder encoder(rec,cache->pipelines);
     View original=v[3],saved{};
     if (probe) {
@@ -313,8 +306,7 @@ static bool dispatch(Recording &rec,AdrenoComputePipeline *pipeline,const StageA
             reinterpret_cast<const void *>(result.host),reinterpret_cast<const void *>(second.host),
             unit,saved.length/unit,clocks.contents) : 0;
         Tile chosen=winner==2 ? Tile::Block32 : tile;
-        if (winner) ticket->decision->tile=chosen;
-        ticket->decision->state.store(winner ? 2 : -1);
+        if (!ticket->decision->finish(winner,chosen)) winner=0;
 #ifdef ELDEN_GPU_PROFILE
         if (compute::sampleRate()) {
             uint64_t ticks[6]={};

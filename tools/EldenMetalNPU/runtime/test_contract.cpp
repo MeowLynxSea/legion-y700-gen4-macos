@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "ComputeContract.h"
+#include "Unified.h"
 #include <cassert>
 #include <limits>
 using namespace elden::native;
@@ -72,7 +73,48 @@ static void tileSelection() {
     assert(!select(ref,ref));
 }
 
+static void fallback() {
+    using elden::compute::Mode;
+    using elden::compute::apple7;
+    using elden::compute::route;
+    static_assert(!apple7(1023) && apple7(1024));
+    bool online=true;
+    unsigned queries=0;
+    auto ready=[&]{ ++queries;return online; };
+    const bool family=apple7(1024);
+    assert(route(false,ready)==Mode::GPU && !queries && family);
+    assert(route(true,ready)==Mode::Parallel && queries==1 && family==apple7(1024));
+    online=false;
+    assert(route(true,ready)==Mode::Default && queries==2 && family==apple7(1024));
+
+    // Even a timing win and a byte-identical first result must not grant
+    // a matrix a reusable decision for different input values.
+    Decision matrix;
+    matrix.matrix=true;
+    assert(!matrix.begin(false) && matrix.begin(true) && !matrix.begin(true));
+    matrix.cancel();
+    assert(matrix.begin(true));
+    _Float16 ref[]={1,-1,2}, changed[]={1,-1,2};
+    uint64_t t[]={1,101,120,150};
+    auto choose=[&]{return selectCandidate(ref,changed,nullptr,2,3,t);};
+    assert(choose()==1);
+    assert(!matrix.finish(choose(),Tile::Block64));
+    assert(matrix.state==-1 && !matrix.begin(true));
+    for (float x:{NAN,INFINITY,-INFINITY}) {
+        changed[0]=_Float16(x);
+        assert(!choose() && !agrees(changed,ref,2,3) && !agrees(changed,changed,2,3));
+    }
+    Decision failed;
+    assert(failed.begin(false) && !failed.finish(0,Tile::Automatic));
+    assert(!failed.finish(1,Tile::Block32) && failed.state==-1);
+    Decision ordinary;
+    assert(ordinary.begin(false) && ordinary.finish(1,Tile::Automatic));
+    ordinary.cancel();
+    assert(!ordinary.finish(0,Tile::Automatic) && ordinary.state==2);
+}
+
 int main() {
+    fallback();
     tileSelection();
     Contract c;
     c.op=Op::NT;

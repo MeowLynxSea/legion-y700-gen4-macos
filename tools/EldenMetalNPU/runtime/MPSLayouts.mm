@@ -2,7 +2,10 @@
 // Public MPS entry points. Exact dyadic inputs distinguish incorrect
 // translations and addressing from legitimate FP16 rounding differences.
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#include <atomic>
+#include <memory>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <cmath>
 
@@ -19,6 +22,8 @@ static bool check(id<MTLDevice> gpu,id<MTLCommandQueue> queue,unsigned m,unsigne
         auto d=[MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:cols rowBytes:stride
                dataType:sizeof(Scalar)==2 ? MPSDataTypeFloat16 : MPSDataTypeFloat32];
         auto buffer=[gpu newBufferWithLength:rows*stride options:MTLResourceStorageModeShared];
+        if (!buffer) return (MPSMatrix *)nil;
+        memset(buffer.contents,0x55,buffer.length);
         return [[MPSMatrix alloc] initWithBuffer:buffer descriptor:d];
     };
     auto a=matrix(ta?k:m,ta?m:k),b=matrix(tb?n:k,tb?k:n),c=matrix(m,n);
@@ -36,9 +41,12 @@ static bool check(id<MTLDevice> gpu,id<MTLCommandQueue> queue,unsigned m,unsigne
     auto cb=[queue commandBuffer];
     if (!op || !cb) return false;
     [op encodeToCommandBuffer:cb leftMatrix:a rightMatrix:b resultMatrix:c];
+    // Nonzero beta makes replay observable even when it writes the same span.
+    auto completed=std::make_shared<std::atomic<unsigned>>(0);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) { ++*completed; }];
     [cb commit];
     [cb waitUntilCompleted];
-    if (cb.status!=MTLCommandBufferStatusCompleted) return false;
+    if (cb.status!=MTLCommandBufferStatusCompleted || *completed!=1) return false;
     unsigned bad=0;
     for (unsigned i=0;i<m;i++) for (unsigned j=0;j<n;j++) {
         int total=0;
@@ -46,7 +54,10 @@ static bool check(id<MTLDevice> gpu,id<MTLCommandQueue> queue,unsigned m,unsigne
         float want=scale ? (total-8*value(i,j,47))/128.f : total/64.f;
         if (float(at(c,i,j))!=want) ++bad;
     }
-    printf("MPS fp%zu %ux%ux%u transpose=%d%d scaled=%d bad=%u\n",8*sizeof(Scalar),m,n,k,ta,tb,scale,bad);
+    auto bytes=static_cast<const unsigned char *>(c.data.contents);
+    for (unsigned i=0;i<m;i++) for (size_t j=n*sizeof(Scalar);j<c.rowBytes;j++)
+        if (bytes[i*c.rowBytes+j]!=0x55) ++bad;
+    printf("MPS fp%zu %ux%ux%u transpose=%d%d scaled=%d completed=1 bad=%u\n",8*sizeof(Scalar),m,n,k,ta,tb,scale,bad);
     return !bad;
 }
 
