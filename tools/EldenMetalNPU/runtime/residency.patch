@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 --- a/driver/Buffer.h
 +++ b/driver/Buffer.h
-@@ -5,12 +5,21 @@
+@@ -1,16 +1,26 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #pragma once
+ #import "Memory.h"
++#include "ComputePages.h"
+
  NS_ASSUME_NONNULL_BEGIN
 
  class SparseTiles;
@@ -19,12 +24,12 @@
  @public
 -    uint64_t _address;
 +    BindingAddress _address;
-+    unsigned _bindings;
-+    bool _permanent;
++    std::unique_ptr<elden::residency::Mapping> _mapping;
++    std::unique_ptr<elden::residency::PageOwner> _pages;
      NSUInteger _length;
      VkDeviceSize _memoryOffset;                        // of its first byte in the VkDeviceMemory
      std::unique_ptr<SparseTiles> _sparse;              // null for a buffer with memory of its own
-@@ -30,6 +39,8 @@
+@@ -30,6 +40,8 @@
  // A buffer that gets its place in a heap from bindAtOffset:.
  - (instancetype)initInHeapOf:(AdrenoDevice *)device memory:(AdrenoMemory *)memory length:(NSUInteger)length options:(MTLResourceOptions)options;
  - (void)bindAtOffset:(NSUInteger)offset;
@@ -50,46 +55,90 @@
 
  @implementation AdrenoBuffer
 
-@@ -41,7 +49,38 @@
+@@ -33,6 +41,26 @@
+         logRefusal([NSString stringWithFormat:@"a buffer over %lu bytes, storage mode %lu", length, storage]);
+         return nil;
+     }
++    const bool profile = elden::residency::enabled() && !elden::residency::stopped.load();
++    const auto base = uintptr_t(bytes) & ~uintptr_t(vm_page_mask);
++    elden::residency::Identity identity{};
++    std::unique_ptr<elden::residency::PageOwner> owner;
++    const char *reason = "unknown_pages";
++    if (profile && length >= (1u<<20) && isTracked(options) &&
++        uintptr_t(bytes) <= UINTPTR_MAX - vm_page_mask &&
++        length <= UINTPTR_MAX - uintptr_t(bytes) - vm_page_mask) {
++        const auto span = mach_vm_round_page(uintptr_t(bytes) - base + length);
++        identity = elden::residency::privatePages(base, span, elden::residency::Phase::Admission, {}, &reason);
++        if (identity.object) {
++            owner = std::make_unique<elden::residency::PageOwner>();
++            if (!owner->retain(base, span) ||
++                elden::residency::privatePages(base, span, elden::residency::Phase::Retained, identity) != identity) {
++                reason = "owner";
++                owner.reset();
++                identity = {};
++            }
++        }
++    }
+     AdrenoMemory *memory = [AdrenoMemory importBytes:bytes
+                                               length:length
+                                              tracked:isTracked(options)
+@@ -41,7 +69,54 @@
      if (!memory) return nil;
      self = [self initInHeapOf:device memory:memory length:length options:options];
      [self bindAtOffset:0];
-+    if (self && length >= (1u<<20) && isTracked(options) && getenv("ELDEN_PROFILE_RESIDENCY"))
-+        _address.owner = self;
-     return self;
+-    return self;
++    if (self && profile) {
++        _mapping = std::make_unique<elden::residency::Mapping>(base, memory->_allocation.bytes, identity);
++        _pages = std::move(owner);
++        if (identity.object) _address.owner = self;
++    }
++    return self;
 +}
 +
-+// Only large no-copy buffers. Keep CPU ownership, offset, logical
-+// length and hazard identity even when the GPU import is idle.
++// The original offset and client ownership live in AdrenoMemory. Publish a
++// new GPU address only after validating the VM object on both sides of import.
 +- (bool)acquireMapping:(bool)permanent {
-+    @synchronized(self) {
-+        if (_permanent) return true;
-+        auto &a = _memory->_allocation;
-+        if (!a.memory) {
-+            adreno::Allocation fresh{};
-+            auto *pages = static_cast<char *>(a.contents) - a.offset;
-+            if (adreno::importPages(_device->_gpu, pages, a.bytes, &fresh)) return false;
-+            a.memory = fresh.memory;
-+            a.address = fresh.address + a.offset;
-+            _address.value = a.address;
++    if (!_mapping) return true;
++    return _mapping->acquire(permanent, [self](elden::residency::Identity expected) {
++        auto &a = self->_memory->_allocation;
++        const auto base = uintptr_t(a.contents) - a.offset;
++        auto *gpu = self->_device->_gpu;
++        auto valid = [&] {
++            return !adreno::lost(gpu) &&
++                elden::residency::privatePages(base, a.bytes, elden::residency::Phase::Restore, expected) == expected;
++        };
++        adreno::Allocation fresh{};
++        if (!valid()) {
++            elden::residency::stopped.store(true);
++            return false;
 +        }
-+        if (permanent) _permanent = true;
-+        else ++_bindings;
++        const auto rc = adreno::importPages(gpu, reinterpret_cast<void *>(base), a.bytes, &fresh);
++        if (rc) return false;
++        if (!fresh.address || fresh.bytes != a.bytes || !valid()) {
++            adreno::free(gpu, fresh);
++            elden::residency::stopped.store(true);
++            return false;
++        }
++        a.memory = fresh.memory;
++        a.address = fresh.address + a.offset;
++        self->_address.value = a.address;
 +        return true;
-+    }
++    });
 +}
 +- (void)releaseMapping {
-+    @synchronized(self) {
-+        if (_permanent || --_bindings) return;
-+        auto &a = _memory->_allocation;
++    auto &a = _memory->_allocation;
++    _mapping->retire([&](elden::residency::Identity expected) {
++        if (adreno::lost(_device->_gpu)) return elden::residency::Identity{};
++        return elden::residency::privatePages(uintptr_t(a.contents) - a.offset, a.bytes, elden::residency::Phase::Release, expected);
++    }, [&] {
 +        adreno::free(_device->_gpu, a);
 +        a.memory = VK_NULL_HANDLE;
 +        a.address = _address.value = 0;
-+    }
++    });
  }
 
  - (instancetype)initWithDevice:(AdrenoDevice *)device
-@@ -78,7 +117,7 @@
+@@ -78,7 +153,7 @@
 
  - (void)bindAtOffset:(NSUInteger)offset {
      _memoryOffset = _memory->_allocation.offset + offset;
@@ -129,39 +178,130 @@
          _version++;
      }
      void setAddress(uint64_t address, uint64_t bytes, NSUInteger index, NSUInteger stride = 0) {
+--- a/driver/Recording.h
++++ b/driver/Recording.h
+@@ -7,6 +7,7 @@
+ #include "elden/runtime/Unified.h"
+ #ifdef ELDEN_GPU_PROFILE
+ #include "elden/runtime/GPUProfile.h"
++#include "ComputeResidency.h"
+ #endif
+ #include <initializer_list>
+ #include <memory>
+@@ -69,6 +70,7 @@
+ #if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
+ #ifdef ELDEN_GPU_PROFILE
+     elden::compute::GPUProfile gpuProfile;
++    elden::residency::RecordedUses computeUses;
+ #endif
+     std::unique_ptr<Upkeep> nativeArguments;
+     size_t nativeBytes=0;
+--- a/driver/Recording.mm
++++ b/driver/Recording.mm
+@@ -141,6 +141,9 @@
+     nativeArguments.reset();
+     nativeBytes=0;
+ #endif
++    // Queue retirement runs once, after the final segment and native checks.
++    if (!ran && !_failure) elden::residency::stopped.store(true);
++    computeUses.finish();
+     upkeep.release();
+     hazards.clear();
+     _segments.clear();
 --- a/driver/Dispatches.mm
 +++ b/driver/Dispatches.mm
-@@ -30,9 +30,29 @@
-     _pipeline = pipeline;
-     _arguments.rewrite();
+@@ -32,7 +32,16 @@
  }
-+// Upkeep also destroys leases of abandoned command buffers.
-+@interface AdrenoComputeLease : NSObject {
-+@public
-+    AdrenoBuffer *resource;
-+}
-+@end
-+@implementation AdrenoComputeLease
-+- (void)dealloc { [resource releaseMapping]; }
-+@end
-+
  void Dispatches::setBuffer(AdrenoBuffer *buffer, NSUInteger offset, NSUInteger index) {
      _recording.upkeep.retain(buffer);
 -    arguments.setBuffer(buffer, offset, index);
 +    if (buffer && buffer->_address.owner) {
-+        auto *lease = [AdrenoComputeLease new];
-+        if (![buffer acquireMapping:false]) {
++        if (!_recording.computeUses.bind(buffer->_mapping.get(),
++                [buffer] { return [buffer acquireMapping:false]; },
++                [buffer] { [buffer releaseMapping]; })) {
 +            _recording.failWithoutMemoryFor(@"compute buffer import");
 +            arguments.setBuffer(nil, offset, index);
 +            return;
 +        }
-+        lease->resource = buffer;
-+        _recording.upkeep.retain(lease);
 +        arguments.setBuffer(buffer, offset, index, 0, true);
 +    } else arguments.setBuffer(buffer, offset, index);
  }
  void Dispatches::setThreadgroupMemory(NSUInteger bytes, NSUInteger index) {
      _threadgroupBytes[index] = uint32_t(bytes);
+@@ -461,6 +470,7 @@
+     }, nil);
+ }
+ void Dispatches::dispatchIndirect(uint64_t threadgroups, AdrenoMemory *memory, MTLSize threads) {
++    _recording.computeUses.escape();
+     dispatch({
+         .threadsPerThreadgroup = {uint32_t(threads.width), uint32_t(threads.height), uint32_t(threads.depth)},
+         .indirect = threadgroups,
+@@ -478,6 +488,7 @@
+
+ // The command processor cannot divide a grid into threadgroups, so the GPU first writes a command from the arguments.
+ void Dispatches::dispatchThreadsIndirect(uint64_t arguments) {
++    _recording.computeUses.escape();
+     _lastMatrixEnd=0;
+     if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
+     AdrenoComputePipeline *fitting = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
+@@ -512,6 +523,7 @@
+ // Everything the dispatches of COMMANDS need besides themselves, and the encoder's PIPELINE when they inherit it; false when it is none of
+ // theirs. RANGE has their range.
+ bool Dispatches::prepareToExecute(AdrenoIndirectCommands *commands, AdrenoMemory *range, const shader::KernelPipeline **pipeline) {
++    _recording.computeUses.escape();
+     // A pipeline that a command brings may use any buffer of the encoder's.
+     StageInterface kernel = {{.buffers = 0x7fffffff, .writtenBuffers = 0x7fffffff, .buffersApart = 1}};
+     *pipeline = nullptr;
+--- a/driver/ComputeEncoder.mm
++++ b/driver/ComputeEncoder.mm
+@@ -166,6 +166,11 @@
+     if (!resource) return;
+     AdrenoResource *used = (AdrenoResource *)resource;
+     _recording->upkeep.retain(used);
++    if ([(id)used isKindOfClass:AdrenoBuffer.class]) {
++        AdrenoBuffer *buffer = (AdrenoBuffer *)used;
++        if (buffer->_address.owner && ![buffer acquireMapping:true])
++            return _recording->failWithoutMemoryFor(@"indirect compute buffer");
++    }
+     if ([(id)used isKindOfClass:AdrenoTexture.class] && ((AdrenoTexture *)used)->_copied)
+         _dispatches->refresh((AdrenoTexture *)used, usage & MTLResourceUsageWrite);
+     _dispatches->use(used->_memory, usage & MTLResourceUsageWrite);
+--- a/driver/ArgumentBuffer.mm
++++ b/driver/ArgumentBuffer.mm
+@@ -156,6 +156,7 @@
+
+ - (void)setArgumentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
+     _target = (AdrenoBuffer *)buffer;
++    if (_target && _target->_address.owner) (void)_target.gpuAddress;
+     char *contents = static_cast<char *>(buffer.contents);
+     _contents = contents ? contents + offset : nullptr;
+ }
+--- a/driver/ResidencySet.mm
++++ b/driver/ResidencySet.mm
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #import "ResidencySet.h"
++#import "Buffer.h"
+
+ @implementation AdrenoResidencySet {
+     AdrenoDevice *__unsafe_unretained _device;
+@@ -20,11 +21,15 @@
+ - (id<MTLDevice>)device { return _device; }
+
+ - (void)addAllocation:(id<MTLAllocation>)allocation {
++    if ([(id)allocation isKindOfClass:AdrenoBuffer.class]) {
++        AdrenoBuffer *buffer = (AdrenoBuffer *)allocation;
++        if (buffer->_address.owner) (void)buffer.gpuAddress;
++    }
+     @synchronized(self) { [_wanted addObject:allocation]; }
+ }
+ - (void)addAllocations:(const id<MTLAllocation> __unsafe_unretained [])allocations count:(NSUInteger)count {
+     @synchronized(self) {
+-        for (NSUInteger i = 0; i < count; i++) [_wanted addObject:allocations[i]];
++        for (NSUInteger i = 0; i < count; i++) [self addAllocation:allocations[i]];
+     }
+ }
+ - (void)removeAllocation:(id<MTLAllocation>)allocation {
 --- a/driver/Tensor.mm
 +++ b/driver/Tensor.mm
 @@ -150,13 +150,13 @@

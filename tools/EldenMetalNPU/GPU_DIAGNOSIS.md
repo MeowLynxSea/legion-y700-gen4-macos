@@ -247,3 +247,126 @@ Y700，Adreno 830，eco，采样期间频率上限为 660 MHz，NPU 关闭。原
 这次复核的对照组在 VAE 期间依次采到 525、443、525 MHz 上限。完整计算调度累计 251.148 秒，到保存 380.83 秒。以该次耗时作权重，矩阵乘法语义识别率 69.62%，实际命中率 54.34%。VAE 的 Winograd 由首次对照的 70.271 秒增加到 85.577 秒。两次对照都没有替换过 Winograd，不能把这个差额计入加速。
 
 实机结果只适用于当前实验设置。主机另执行 95 组 Metal 标量参考对照，普通和带诊断信息的编译插件分别接受 32 个测试、拒绝 64 个测试。Python 回归 336 项，跳过 2 项，其余通过。
+
+## P0.1　原图第二段 UNet 分配诊断
+
+**第一阶段离线诊断。** 随后的同驱动实测见本节末尾。基线为 `ae98729`，TurnipMetal 为 `20f51840c8c2849e208c6e60def9065c5ec51d14`。USB 只读核对时已有登录用户，系统驱动、编译插件和缓存标识为 `d61768a651ab`、`4c90b60e00fc`、`b2e47437c7dc`，与上次隔离环境不符。未启动推理、安装或刷写。保留 Apple7、原应用签名、原模型、预算、扫除及回收策略。这一阶段未改映射规则。
+
+### 已确认的失败边界
+
+逐份核对既有 P0 的日志、监控文件、退出状态与 SHA-256，ar 的收尾摘要来自 ar.resume。五轮均有 Apple7、默认输入、一步、种子 70017、CFG 5.5 的记录。系统 wired 上限均显示 8192 MiB。峰值取整份 mon 的第一项 wired，约每三秒一次，表示可见系统峰值下界。下表按历史执行记录分列，时间为成功到保存或失败到退出。重映射次数均未知，旧日志没有该事件。
+
+| 历史轮 | 隔离驱动摘要前缀 | 按需映射 | 完成 | wired 峰值 MiB / 样本数 | 故障 / 恢复增量 | 秒 |
+|---|---|---|---|---|---|---|
+| a | 5ca7431bf827 | 关 | 退出 134 | 6295 / 72 | 0 / 0 | 221.24 |
+| b | 1595d4eb306e | 关 | 退出 134 | 7257 / 68 | 0 / 0 | 212.50 |
+| ar | a6c8f804fc5d | 开 | 保存成功 | 4698 / 127 | 0 / 0 | 400.31 |
+| bc | a11b7d4f58b9 | 开 | 保存成功 | 4723 / 111 | 0 / 0 | 351.70 |
+| ac | a11b7d4f58b9 | 开 | 保存成功 | 4913 / 119 | 0 / 0 | 380.83 |
+
+历史描述统计关 0/2、开 3/3。关与开没有共用驱动，bc 启用了替换，ac 解码期间频率上限发生变化。**不构成单变量对照**。不能据此量化映射收益、推断失败瞬间的余额或认定某次回收是成功原因。
+
+* a.log 第 9846–9847 行在 UNet 1 成功后紧接着出现 13,107,200 字节客户端导入拒绝，返回 `0xe00002bd`（`kIOReturnNoMemory`），随后 MPSNDArray 断言。固定版 `GpuDevice::charge` 扫除后仍不足返回 `0xe00002be`（`kIOReturnNoResources`）。按这条代码路径可排除 charge 直接拒绝和 VA 容量或空隙直接拒绝。仍可能是对象、持久描述符、固定页、物理段表、VA 元数据、SMMU 表或后端包装对象分配失败。不能排除整体内存压力。
+* b.log 第 12880 行 UNet 1 成功，第 20293 行拒绝 31,457,280 字节，紧随的 MPS 断言明确指向私有 MTLBuffer。旧 `adreno::allocate` 只返回布尔量，底层错误码未知。2,281,674,972 是进程的 `_allocatedBytes`，不覆盖 no-copy，也不能用它算剩余预算。
+* 两轮均已 Ready 两段，未见 UNet 2 OK，不能把其他历史运行的 3 GiB 堆失败或后台页故障归为这里的首因。阶段根据应用标记之间的日志顺序判断，异步线程的具体算子归属未知。
+
+### 如何读新日志
+
+[分配诊断](runtime/allocation.patch) 只进入 [隔离 profile](runtime/driver.py)。`ELDEN_PROFILE_ALLOC=1` 开启，未设置或设为 0 关闭。每个同步请求用线程局部作用域关联 Metal 与 BO 创建。只记录数值和固定枚举。无地址、标签、模型内容、提示词或输出数据。序号按进程递增，缺号不接受为完整证据。
+
+* `heap` 为整个 MTLHeap 描述大小，实际 backing 先按页取整。`suballocation` 的 `heap_gap/heap_offset` 是堆内放置失败，没有新增固定页。`buffer/private_buffer` 记录独立缓冲区。`nocopy` 和 `remap` 分开计，后者只统计实际重新导入，`same_va` 只比较上次地址是否相等。
+* 字节字段 `bytes/align/bo_bytes/charge` 分别是逻辑申请、对齐、BO 请求和本次计费量。池内小分配可无 BO 调用。`recommended` 来自工作集建议值，普通连接已扣两份配置预留。`budget/wired/available` 来自最后一次 charge 在锁内的总预算、已有计费和扣除动态保留后的可用量，均在当前计费前。计费成功仍可能在后续失败并退款，不能将 charge 累加当峰值。
+* [可选内核补丁](runtime/allocation-kernel.patch) 只给专用隔离镜像使用，不进入系统构建。只读页标识匹配时，受跟踪请求使用同一次 BO 调用的扩展回复，原状态逐位返回给后端。普通内核仍走原始调用，无重试。导入路径为 charge → 描述符 → wire_prepare → physical_spans → GPU VA → smmu_map。新建缓冲区先留 VA 再固定页。VA 拒绝区分容量、对齐及 4 GiB 界线下的空隙、范围表扩容。最大连续空隙未知。
+* `rc` 以无符号十进制记录，成功为 0。旧内核只看到 `bo_create` 和原码。BO 成功后包装失败为 `after_bo`，没有原码的布尔失败、未走 charge、拿不到的内部阶段和余额都保留 `unknown`。不能从错误码或相邻采样反推字段。
+
+### 构建和复测
+
+以下命令从仓库根目录执行。TURNIPMETAL 指向上述固定源码，VULKAN 指向对应 Mesa 的 include，BACKEND 指向对应 libadreno.a。离线测试只在临时目录应用内核补丁。
+
+```sh
+R="$PWD/tools/EldenMetalNPU/runtime"
+T=$(mktemp -d)
+python3 -B "$R/driver.py" --profile-gpu "$TURNIPMETAL" "$T/profile" "$VULKAN" "$BACKEND"
+bash "$R/check_alloc.sh" "$TURNIPMETAL" "$T/profile" "$VULKAN"
+xcrun clang++ -arch arm64 -mmacosx-version-min=14.4 -std=c++17 -O3 -fobjc-arc -dynamiclib \
+  "$R/TrialDevice.mm" -o "$T/profile/select.dylib" -framework IOKit -framework Foundation -framework Metal
+codesign -fs - "$T/profile/trialdriver"
+codesign --verify --strict "$T/profile/trialdriver"
+```
+
+若需要精确区分内核阶段，先为隔离镜像准备单独的 TurnipMetal 源码副本。两组都用该镜像。未具备专用镜像时只报告普通内核可见的边界。
+
+```sh
+mkdir "$T/diag-tm"
+git -C "$TURNIPMETAL" archive 20f51840c8c2849e208c6e60def9065c5ec51d14 | tar xf - -C "$T/diag-tm"
+git -C "$T/diag-tm" apply --no-index "$R/allocation-kernel.patch"
+cp "$R/GpuAllocationProbe.h" "$T/diag-tm/"
+```
+
+在空闲且已授权的隔离环境，使用匹配的插件与缓存身份。记录 BOOT、供电、温度、后台负载和初始缓存状态。将 trialdriver、select.dylib 和 [采集脚本](runtime/allocation_run.sh) 放在独立测试目录。登录窗口无人使用时执行，若需要管理员读取 NPU 状态，脚本通过 sudo 以 wai 的非 root 属主运行负载。使用空的新结果目录名。脚本只链接原件，单独的工作目录接收应用自身输出。监控与日志在目录外层，取回分析时只需 .log、.mon、.id 文件。
+
+```sh
+caffeinate -i bash allocation_run.sh "$MODEL_DIR" alloc-abba
+# 取回主机后
+python3 -B tools/EldenMetalNPU/runtime/allocation_report.py alloc-abba
+# 中途停止时可单看已结束的一轮
+python3 -B tools/EldenMetalNPU/runtime/allocation_report.py alloc-abba --run a1
+```
+
+a1、b1、b2、a2 每轮新进程。a 删除 `ELDEN_PROFILE_RESIDENCY`，b 设为 1，新补丁只认精确值 1。两组均强制 GPU，关闭 NPU 派单、网格计时与算子替换。`ELDEN_PROFILE_ORIGINAL=1` 直接执行原网格，覆盖旧 native 对照仍允许的向量路径。每轮核对 NPU 关闭、Apple7、隔离设备和输入，核对驱动、启动时间、插件、签名原件与模型文件的组合摘要。退出 0、UNet 2 成功、保存标记和新 PNG 齐全才计完成。报告逐轮峰值、成功及失败重映射、VA 变化、页故障与恢复增量、失败阶段、到保存及进程时间。保留首次和重复结果，不主动清缓存。
+
+### 本轮回归与遗留
+
+* 固定内核核心使用模拟 GPU 和 IOKit 页，ASan/UBSan 验证了预算拒绝、描述符缺失、准备页失败、VA 容量和对齐空隙不足、只读回退、取整、失败退款及解除固定。前两类内存不足点（描述符和准备页）同为 0xe00002bd。模拟 IOKit 调用核对普通与扩展回复、原码、无重复调用、关闭无输出。
+* 上游 gpu-device 在本机默认 ASan 填充下第 19 行零页断言失败，未改固定源码同样失败。按模拟器零页假设设置 `malloc_fill_byte=0` 后 gpu-device 和 sparse-memory 均通过。新故障注入测试使用默认填充。
+* 隔离和发布驱动链接通过，发布二进制不含分配诊断开关。主机 Metal FP32 44 组、FP16 51 组通过。最初的 Python 339 项中 337 通过、2 跳过。合成采集流程只验证日志过滤、失败分母和统计，不作为 Y700 成绩。
+* 未构建完整设备内核。主机公开 SDK 对原版和补丁版都缺少 clear_wait、copyObjectForPortNameInTask、copyPortNameForObjectInTask 声明。未实测内核扩展回复和原图失败的具体内核分支。
+
+## P0.1　按需驻留与安全回收
+
+[隔离补丁](runtime/residency.patch) 与 [分配诊断](runtime/allocation.patch) 只在 `--profile-gpu` 中应用。发布构建不应用二者。默认关闭，清除 `ELDEN_PROFILE_RESIDENCY` 或置零并启动新进程即可回退。分配日志开关独立。没有提高预算、缩小桌面预留或更改内核扫除策略。
+
+* [VM 准入](runtime/ComputePages.h) 要求初次导入前为单个私有匿名区域，至少 1 MiB，hazard tracking 开启。持有只读 Mach 内存条目以保持原对象身份，不增加 CPU 映射或主动固定物理页。对象全标识及对象内偏移仅在进程内核验。平板返回 V2，能读完整标识但没有 V3 的 wired 页数。IOKit 会让原私有对象呈现共享状态，按阶段核对本进程实际持有的引用。外部 pager、影子、已共享或未知区域均不准入。地址和标识均不写日志。
+* [引用管理](runtime/ComputeResidency.h) 登记所有 no-copy 导入的完整页区间。重叠两方都不再回收。同一个 Recording 重复绑定只计一次，强持有缓冲区，录制后未提交也占用。队列走到最后一次完成或销毁未提交录制时归还。Metal 4 复用时，队列移走旧录制，新 begin 创建另一份。公开 GPU 地址、间接派发、参数缓冲、显式资源声明或驻留集采用常驻映射。仅直接计算绑定可进入按需路径。
+* 重映射前后核验设备和原对象身份，成功后才发布新地址，保留客户端偏移、长度和原释放回调。导入失败让该次录制失败，不提交陈旧地址。设备丢失或身份错误停止继续回收。最后一名使用者完成后 `unmap` 记录请求，内核仍可等在途工作结束后才返还物理页。系统 wired 回落与请求次数分开统计。
+* [采集脚本](runtime/allocation_run.sh) 每轮保存分配阶段、准入分类、重映射次数、SHA-256 和数值计数，不采集提示词、权重、像素或潜变量。应用自行保存的输出留在各轮独立工作目录。出现故障、恢复、设备丢失、重映射失败、用户登录或输出摘要不同时停止。对照因分配失败未出图仍计入分母。[报告](runtime/allocation_report.py) 分别判断连续两次开启时的一致性和跨开关的一致性。没有完整输出的一侧记为 unknown。仅有释放、没有后续重新绑定时，不能声称已覆盖重映射。
+
+### 回归命令
+
+从仓库根目录运行上述 `check_alloc.sh`，另执行以下命令。设备程序只放在授权的临时目录，和 trialdriver、select.dylib 放在一起。
+
+```sh
+python3 -B -m unittest discover -s tests
+bash "$R/check.sh" --metal
+xcrun clang++ -arch arm64 -mmacosx-version-min=14.4 -std=c++20 -O1 -Wall -Wextra -Werror \
+  -fobjc-arc "$R/test_residency_device.mm" -framework Foundation -framework Metal -o "$T/profile/smoke"
+# 设备上，以普通测试用户分别验证带回调和不带回调的缓冲
+for mode in 0 1; do
+    for arg in '' nil; do
+        env DYLD_INSERT_LIBRARIES="$PWD/select.dylib" ELDEN_PROFILE_ALLOC=1 ELDEN_PROFILE_RATE=0 \
+          ELDEN_PROFILE_ORIGINAL=1 ELDEN_NATIVE_CONTROL=1 ELDEN_PROFILE_RESIDENCY="$mode" ./smoke $arg
+    done
+done
+```
+
+[模拟内核测试](runtime/test_residency.cpp) 连续八轮读回全部输入页，16 次提交，8 次导入及释放，每轮结束固定量归零。另测八线程并发 128 轮、未提交取消、事件等待、重复绑定与完成、容器复用、预算拒绝、固定页拒绝、旧 VA 被另一个对象占用、重置重放、终止和进程退出。硬件上不人为触发设备重置。主机 Metal 两队列共 16 次全量输出匹配，8 次导入、8 次释放，另测同址同大小的 VM 对象替换及同一文件的私有和共享视图。两个队列重复提交同一 IB，先完成后提交者并重复通知其完成，阻塞中的读者仍有映射。主机 Metal FP32 44 组、FP16 51 组通过。Python 341 项中 339 项通过、2 项跳过。
+
+### 本轮 Y700 实测
+
+**原图没有恢复出图。** 重启后在无人登录、USB 供电、NPU=0 的 Y700 运行。只在测试进程选择隔离驱动，未替换系统组件。系统 TurnipMetal、编译插件、缓存身份分别为 `d61768a651ab`、`4c90b60e00fc`、`b2e47437c7dc`。启动前验证原签名及 33 个文件的 SHA-256。应用摘要为 `23fe8795ec1d`，固定 Apple7、原网格、默认输入、一步、种子 70017、CFG 5.5。系统 wired 上限 8192 MiB，工作集建议值 6144 MiB。频率上限接口返回 0，实际限频未知。未固定时钟、温度或编译缓存。
+
+初版隔离驱动 `8ac49055e21a` 要求客户提供释放回调。完整 a1、b1、b2、a2 四轮均在 UNet 1 成功后退出 134。关闭和开启均完成 0/2，峰值依次为 7186、7186、7193、7186 MiB，每轮末尾 80 MiB。两次开启各有 955 个大型请求没有回调，均无回收。新版本改为持有 VM 对象，另行测试，未将两版合并统计。
+
+**新版隔离驱动 `356ef9060c88`，系列未完成。** 三次启动的组合摘要前缀均为 `3e92d8d79c8a`。每三秒左右采样，末尾再等待三秒。系统采样峰值是下界。中止导致缺少最后的身份复核，不能作完整 ABBA 结论。
+
+| 轮次 | 按需 | 退出 / 秒 | wired 起点 → 峰值 → 末次 MiB | 样本 | 解除请求 / 重映射 | 页故障 / 恢复 / 失败任务 |
+|---|---|---|---|---|---|---|
+| a1 | 关 | 134 / 137.86 | 80 → 7186 → 80 | 46 | 0 / 0 | 0 / 0 / 0 |
+| b1 | 开 | 134 / 142.17 | 80 → 7174 → 80 | 47 | 0 / 0 | 0 / 0 / 0 |
+| b2 | 开 | 1 / 76.96 | 80 → 882 → 80 | 27 | 0 / 0 | 0 / 0 / 0 |
+| a2 | 关 | 未运行 | 未知 | — | — | — |
+
+* **已确认**　a1 的序号 3290–3292 和 b1 的 3297–3299 均为两个 heap 和一个 private_buffer，均出现在 UNet 1 OK 之后，未出现 UNet 2 OK，请求和 BO 大小同为 31,457,280 字节。三次 `bo_create` 均返回 3758097086（0xe00002be，kIOReturnNoResources）。b1 的 955 次大型导入共申请 6,070,640,640 字节，全部带外部 pager。b2 退出前的 243 次也都带外部 pager。无法从这些字段证明独占或排除外部别名，保持原行为。没有发现重映射失败、设备丢失、重放、看门狗或错误计数增量。关闭完成 0/1，开启完成 0/2。无 PNG 或完整潜变量，输出一致性未知。12 MiB 峰值差不能归给按需驻留。
+* **仍待验证**　普通内核未提供失败瞬间可用量和内部阶段。预算检查是候选原因，GPU VA、映射和句柄路径也可能返回同一码。当前结果不能倒推旧的 0xe00002bd。b2 在 UNet 1 完成前退出 1，没有 GPU 分配拒绝。停止时磁盘仅剩 2.6 GiB，存在未写完的编译临时包。磁盘空间是可能因素，未证实因果。脚本中止后平板已有人登录，未继续。仅移除了可由时间窗、目录类型和属主核对为本轮生成的缓存、临时包及两个实验目录，剩余约 42 GiB。未清空已有缓存。
+* **可追踪资源的实测**　同一新版驱动下，[双队列测试](runtime/test_residency_device.mm) 对 1 MiB 私有匿名页，分别带回调和不带回调，各做关闭和开启两组。每组丢弃一份未提交录制，十轮相同输入，每轮两个命令缓冲共检查 262,144 个 uint 的两份结果。共 80/80 份逐项正确。两组关闭均无解除或重映射，两组开启各 9 次解除和 9 次重映射，其中各 7 次地址变化。主动暴露地址后均稳定，回调分别一次和零次。各组前后均为 80 MiB，故障及恢复零增量。未在实机强制重置、注入故障或终止在途进程。
+* **复测**　在空闲隔离环境从头执行上方采集命令，MODEL_DIR 为原始 WAI-v17 目录。每轮不同路径可能新增约 6 GiB 编译缓存，应为四轮和临时包留出空间。复测脚本已加每轮前 10 GiB 磁盘余量检查，仅离线验证，不改变 GPU 预算。中断时用 `python3 -B tools/EldenMetalNPU/runtime/allocation_report.py alloc-abba --partial` 核对已结束轮次，报告保留缺项。下一步需要在匹配的隔离内核上获取具体拒绝阶段，另需证明外部页对象身份、全部别名及跨设备读者的生命周期。在此之前保持默认关闭。

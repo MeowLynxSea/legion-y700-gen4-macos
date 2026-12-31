@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+import tempfile
+import unittest
+from pathlib import Path
+
+from tools.EldenMetalNPU.runtime.allocation_report import compare, counters, summarize
+from tools.EldenMetalNPU.runtime.driver import stage
+
+
+class GPUAllocation(unittest.TestCase):
+    monitor = """lost 0 recoveries 1 jobs_replayed 0
+wired 36 MiB of 8192, surfaces 8, faults 0
+lost 0 recoveries 2 jobs_replayed 0
+wired 92 MiB of 8192, surfaces 8, faults 3
+"""
+    log = """INPUT 1 70017, 5.5,
+GPUALLOC_CONFIG residency=1 original=1 gpu_only=1
+GPUPROFILE apple7=1 rate=0
+ISOLATED
+UNET1_OK
+GPUALLOC seq=1 kind=remap bytes=123 bo_bytes=4096 available=unknown ok=1 stage=done rc=0 same_va=0
+UNET2_OK
+SAVED 300.12s
+real 301.25
+PNG_OK
+RESULT=0
+"""
+
+    def test_abba_failures_are_not_dropped(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for name in ("a1", "b1", "b2", "a2", "end"):
+                (root / (name + ".id")).write_text("a" * 64)
+                log = self.log
+                if name.startswith("a"):
+                    log = log.split("UNET2_OK")[0].replace("residency=1", "residency=0")
+                    log = log.replace("remap", "nocopy").replace("ok=1 stage=done rc=0", "ok=0 stage=wire_prepare rc=3758097085")
+                    log += "RESULT=134\n"
+                (root / (name + ".log")).write_text(log)
+                (root / (name + ".mon")).write_text(self.monitor)
+            result = compare(root)
+            self.assertEqual(result["completion"], {"off": "0/2", "on": "2/2"})
+            self.assertEqual(result["repeated_on"], "unknown")
+            self.assertEqual(result["against_off"], "unknown")
+            self.assertFalse(result["remapped_in_both"])
+            a, b = result["runs"]["a1"], result["runs"]["b2"]
+            self.assertEqual(a["failures"][0]["phase"], "unet2")
+            self.assertEqual(a["failures"][0]["available"], "unknown")
+            self.assertEqual((b["remaps"], b["changed_va"], b["wired_peak_mib"]), (1, 1, 92))
+            self.assertEqual((b["faults"], b["recoveries"], b["saved_s"]), (3, 1, 300.12))
+            (root / "end.id").unlink()
+            (root / "a2.log").unlink()
+            with self.assertRaises(FileNotFoundError):
+                compare(root)
+            part = compare(root, partial=True)
+            self.assertFalse(part["full_series"])
+            self.assertEqual(part["missing"], ["a2"])
+            self.assertEqual(part["completion"], {"off": "0/1", "on": "2/2"})
+            (root / "b1.id").write_text("b" * 64)
+            with self.assertRaises(ValueError):
+                compare(root, partial=True)
+
+    def test_invalid_or_incomplete(self):
+        for old, new in (("apple7=1", "apple7=0"), ("original=1", "original=0"), ("70017", "1"),
+                         ("gpu_only=1", "gpu_only=0"), ("RESULT=0", ""), ("seq=1", "seq=2")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                summarize(self.log.replace(old, new), self.monitor, 1)
+        self.assertFalse(summarize(self.log.replace("PNG_OK", ""), self.monitor, 1)["complete"])
+        self.assertEqual(counters("")["wired_peak_mib"], "unknown")
+        self.assertEqual(counters(self.monitor * 2)["faults"], "unknown")
+
+    def test_output_and_retirement(self):
+        monitor = self.monitor + "lost 0 recoveries 2 jobs_replayed 0\nwired 35 MiB of 8192, surfaces 8, faults 3\n"
+        values = counters(monitor)
+        self.assertEqual((values["wired_delta_mib"], values["peak_to_end_mib"]), (-1, 57))
+        self.assertEqual(values["jobs_failed"], "unknown")
+        self.assertEqual(values["jobs_replayed"], 0)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for name in ("a1", "b1", "b2", "a2", "end"):
+                (root / (name + ".id")).write_text("a" * 64)
+                log = self.log.replace("PNG_OK", "PNG_OK\nPNG_SHA256=" + "1"*64 + "\nLATENT_SHA256=" + "2"*64)
+                if name.startswith("a"):
+                    log = log.replace("residency=1", "residency=0").replace("remap", "nocopy")
+                else:
+                    log = log.replace("UNET1_OK", "UNET1_OK\nGPURESIDENT admission=candidate bytes=1048576\n"
+                                      "GPUALLOC seq=2 kind=unmap ok=1")
+                (root / (name + ".log")).write_text(log)
+                (root / (name + ".mon")).write_text(monitor)
+            report = compare(root)
+            self.assertTrue(report["remapped_in_both"])
+            self.assertEqual(report["runs"]["b1"]["admissions"], {"candidate": 1})
+            self.assertEqual(report["against_off"], "match")
+            self.assertEqual(report["repeated_on"], "match")
+            b2 = root / "b2.log"
+            b2.write_text(b2.read_text().replace("2"*64, "3"*64))
+            self.assertEqual(compare(root)["repeated_on"], "different")
+            self.assertEqual(compare(root)["against_off"], "different")
+
+    def test_invalid_residency(self):
+        with self.assertRaisesRegex(ValueError, "residency disabled"):
+            summarize(self.log.replace("residency=1", "residency=0").replace("remap", "unmap"), self.monitor, 0)
+        trace = self.log.replace("same_va=0", "same_va=unknown\nGPURESIDENT state=stopped")
+        result = summarize(trace, self.monitor, 1)
+        self.assertTrue(result["stopped"])
+        self.assertEqual(result["changed_va"], "unknown")
+
+    def test_isolation_before_patch(self):
+        with self.assertRaisesRegex(ValueError, "isolated GPU profile"):
+            stage(Path(), Path(), isolated=False, trial=True, profile_gpu=True)

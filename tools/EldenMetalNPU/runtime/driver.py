@@ -27,6 +27,8 @@ def tree_digest(root):
 
 
 def stage(root, out, isolated=True, reference=False, trial=False, profile_gpu=False):
+    if profile_gpu and (not isolated or not trial or reference):
+        raise ValueError("allocation probe requires the isolated GPU profile")
     if reference and not isolated:
         raise ValueError("reference must stay isolated")
     if out.exists() or out.is_relative_to(root):
@@ -47,7 +49,7 @@ def stage(root, out, isolated=True, reference=False, trial=False, profile_gpu=Fa
     if trial:
         patches.append("v1.patch")
     if profile_gpu:
-        patches.append("residency.patch")
+        patches.extend(("residency.patch", "allocation.patch"))
     for name in patches:
         subprocess.run(["git", "apply", "--no-index", "--whitespace=error", HERE / name],
                        cwd=metal, check=True, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(out)})
@@ -65,6 +67,11 @@ def stage(root, out, isolated=True, reference=False, trial=False, profile_gpu=Fa
         )
         if profile_gpu:
             files += ("runtime/IR3Stats.h", "runtime/GPUProfile.h")
+            for header in ("AllocationProfile.h", "GpuAllocationProbe.h", "ComputePages.h", "ComputeResidency.h"):
+                shutil.copyfile(HERE / header, metal / header)
+            # Compile the pinned call boundary into the profile before linking
+            # libadreno.a. Its original kernel.cc.o is then not extracted.
+            (driver / "AllocationCalls.mm").write_text('#include "../backend/kernel.cc"\n')
         for path in files:
             dest = driver / "elden" / path
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -115,7 +122,7 @@ def build(root, out, vulkan, backend, isolated=True, reference=False, simdgroup_
         if simdgroup_trial:
             tool.FLAGS.append("-DELDEN_SIMDGROUP_TRIAL=1")
         if profile_gpu:
-            tool.FLAGS.append("-DELDEN_GPU_PROFILE=1")
+            tool.FLAGS.extend(["-DELDEN_GPU_PROFILE=1", "-I", str(metal)])
         elif not reference:
             tool.FLAGS.append("-DELDEN_UNIFIED_TRACE=1")
         tool.FLAGS.extend(["-include", str(out / "prefix.h")])

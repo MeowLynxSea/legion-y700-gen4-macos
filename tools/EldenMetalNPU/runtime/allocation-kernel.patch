@@ -1,0 +1,253 @@
+# SPDX-License-Identifier: MIT
+--- a/kernel/GpuMemory.h
++++ b/kernel/GpuMemory.h
+@@ -4,6 +4,7 @@
+ #include <IOKit/IOTypes.h>
+ #include <stddef.h>
+ #include <stdint.h>
++#include "../GpuAllocationProbe.h"
+ class IOBufferMemoryDescriptor;
+ class IOMemoryDescriptor;
+
+@@ -45,10 +46,10 @@
+     /* A client's memory, not wired yet: it takes no page before wire(). */
+     IOReturn create(size_t bytes,unsigned bits,bool cached);
+     /* The very pages a task has at an address now. */
+-    IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned bits);
++    IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned bits,GpuAllocationReply *probe=nullptr);
+     /* Pages [offset, offset + bytes) of a descriptor; takes a reference. */
+     IOReturn import(IOMemoryDescriptor *,size_t offset,size_t bytes,unsigned bits);
+-    IOReturn wire();
++    IOReturn wire(GpuAllocationReply *probe=nullptr);
+     void unwire();
+     /* The state the pages were in. Volatile and Empty need them unwired. */
+     GpuPurge purge(GpuPurge);
+--- a/kernel/GpuDevice.h
++++ b/kernel/GpuDevice.h
+@@ -117,7 +117,7 @@
+
+     /* A program hears of what the render server's reserve, and as much again for the windows and the other programs, leave. */
+     void info(const GpuConnection *c,GpuInfo *out) const {*out=config_.info;if(!c->render_server)out->budget_bytes-=2*config_.render_reserve;}
+-    IOReturn createBo(GpuConnection *,void *task,const GpuBoCreate &,GpuBoCreated *);
++    IOReturn createBo(GpuConnection *,void *task,const GpuBoCreate &,GpuBoCreated *,GpuAllocationReply *probe=nullptr);
+     IOReturn setBoState(GpuConnection *,const GpuBoState &,uint32_t *before);
+     IOReturn createQueue(GpuConnection *,GpuQueueCreated *);
+     IOReturn createEvent(GpuConnection *,GpuTimeline *shared,uint64_t initial,GpuEventCreated *);
+@@ -181,7 +181,7 @@
+     void dropLocked(GpuConnection *);
+     void bury();
+     uint64_t keptLocked() const;                       /* what of its reserve the render server has yet to take */
+-    IOReturn charge(uint64_t bytes,bool render_server);
++    IOReturn charge(uint64_t bytes,bool render_server,GpuAllocationReply *probe=nullptr);
+     void refund(uint64_t bytes);
+     GpuHandleEntry *entryLocked(GpuConnection *,uint64_t handle,unsigned kinds);
+     uint64_t addHandleLocked(GpuConnection *,GpuHandleEntry::Kind,void *object);
+@@ -191,7 +191,7 @@
+     void whenIdleLocked(GpuBuffer *);
+     uint64_t doneUpTo(const GpuConnection *c) const {return c->first?c->first->serial-1:c->submitted;}
+     GpuBuffer *newBuffer(GpuConnection *);
+-    IOReturn back(GpuBuffer *);                        /* wires and maps; the bytes are charged */
++    IOReturn back(GpuBuffer *,GpuAllocationReply *probe=nullptr);                        /* wires and maps; the bytes are charged */
+     void unback(GpuBuffer *);
+     IOReturn hollow(GpuBuffer *,uint64_t bytes,uint64_t kept);
+     void assign(GpuBuffer *sparse,const GpuBindRange &,GpuBuffer *memory);
+--- a/kernel/GpuMemory.cpp
++++ b/kernel/GpuMemory.cpp
+@@ -88,7 +88,7 @@
+     return kIOReturnSuccess;
+ }
+
+-IOReturn GpuMemory::importTask(void *task,uint64_t address,size_t bytes,unsigned bits)
++IOReturn GpuMemory::importTask(void *task,uint64_t address,size_t bytes,unsigned bits,GpuAllocationReply *probe)
+ {
+     if(bytes_)return kIOReturnBusy;
+     if(!task || !address || address%GpuPageSize || !sizeFits(bytes,bits) || address>UINT64_MAX-bytes)return kIOReturnBadArgument;
+@@ -100,9 +100,10 @@
+         IOMemoryDescriptor *pages=IOMemoryDescriptor::withAddressRange(address,bytes,
+             IOOptionBits(direction)|IOOptionBits(kIOMemoryMapperNone)|kIOMemoryPersistent,static_cast<task_t>(task));
+         if(!pages)continue;
++        if(probe)probe->stage=GpuAllocationStage::Descriptor;
+         status=import(pages,0,bytes,bits);
+         pages->release();
+-        if(!status)status=wire();
++        if(!status)status=wire(probe);
+         if(!status) {read_only_=read_only_ || direction==kIODirectionOut;return kIOReturnSuccess;}
+         release();
+     }
+@@ -119,13 +120,15 @@
+     return kIOReturnSuccess;
+ }
+
+-IOReturn GpuMemory::wire()
++IOReturn GpuMemory::wire(GpuAllocationReply *probe)
+ {
++    if(probe)probe->stage=GpuAllocationStage::Prepare;
+     if(!shared_ || wired_)return kIOReturnNotReady;
+     /* Direction None is the descriptor's own. Memory another holder prepared for reading only refuses a prepare that may write. */
+     IOReturn status=read_only_?kIOReturnNotWritable:shared_->prepare(kIODirectionNone);
+     if(status && shared_->prepare(kIODirectionOut)==kIOReturnSuccess) {read_only_=true;status=kIOReturnSuccess;}
+     if(status)return status;
++    if(probe)probe->stage=GpuAllocationStage::Spans;
+     status=lookUp(shared_,false);
+     if(status) {shared_->complete(kIODirectionNone);return status;}
+     wired_=true;
+--- a/kernel/GpuResidency.cpp
++++ b/kernel/GpuResidency.cpp
+@@ -18,12 +18,20 @@
+     for(const GpuConnection *c=connections_;c;c=c->next)if(c->render_server)has+=c->bytes;
+     return has<config_.render_reserve?config_.render_reserve-has:0;
+ }
+-IOReturn GpuDevice::charge(uint64_t bytes,bool render_server)
++IOReturn GpuDevice::charge(uint64_t bytes,bool render_server,GpuAllocationReply *probe)
+ {
+     for(bool swept=false;;swept=true) {
+         {
+             GpuHeld held(lock_);
+-            if(wired_+bytes+(render_server?0:keptLocked())<=config_.info.budget_bytes) {wired_+=bytes;return kIOReturnSuccess;}
++            const uint64_t kept=render_server?0:keptLocked();
++            if(probe) {
++                probe->stage=GpuAllocationStage::Charge;
++                probe->budget=config_.info.budget_bytes;
++                probe->wired=wired_;
++                probe->charged=bytes;
++                probe->available=probe->budget>wired_+kept?probe->budget-wired_-kept:0;
++            }
++            if(wired_+bytes+kept<=config_.info.budget_bytes) {wired_+=bytes;return kIOReturnSuccess;}
+         }
+         if(swept)return kIOReturnNoResources;
+         sweep();                                       /* what was closed a moment ago may be all that is missing */
+@@ -43,9 +51,10 @@
+     ++c->references;
+     return b;
+ }
+-IOReturn GpuDevice::back(GpuBuffer *b)
+-{
+-    IOReturn status=b->memory.wired()?kIOReturnSuccess:b->memory.wire();
++IOReturn GpuDevice::back(GpuBuffer *b,GpuAllocationReply *probe)
++{
++    IOReturn status=b->memory.wired()?kIOReturnSuccess:b->memory.wire(probe);
++    if(!status && probe)probe->stage=GpuAllocationStage::Map;
+     if(!status && (status=config_.space->map(&b->range,b->memory,b->access)))b->memory.unwire();
+     GpuHeld held(lock_);
+     if(status)wired_-=b->memory.bytes();else b->owner->bytes+=b->memory.bytes();
+@@ -121,8 +130,9 @@
+     }
+     delete b;
+ }
+-IOReturn GpuDevice::createBo(GpuConnection *c,void *task,const GpuBoCreate &request,GpuBoCreated *out)
+-{
++IOReturn GpuDevice::createBo(GpuConnection *c,void *task,const GpuBoCreate &request,GpuBoCreated *out,GpuAllocationReply *probe)
++{
++    if(probe)probe->stage=GpuAllocationStage::Validate;
+     *out={};
+     if(request.source==GpuBoSurface)
+         return request.bytes || request.flags || request.object>UINT32_MAX?kIOReturnBadArgument:
+@@ -135,25 +145,30 @@
+     const uint64_t bytes=pageUp(request.bytes);
+     const bool backed=!(request.flags&(GpuBoUnbacked|GpuBoSparse)),cached=!made || request.flags&GpuBoCached;
+     const uint64_t charged=sparse?GpuBuffer::sparseBytes(bytes):backed?bytes:0,kept=c->render_server?0:RenderAddresses;
+-    IOReturn status=charged?charge(charged,c->render_server):kIOReturnSuccess;
++    IOReturn status=charged?charge(charged,c->render_server,probe):kIOReturnSuccess;
+     if(status)return status;
++    if(probe)probe->stage=GpuAllocationStage::Buffer;
+     GpuBuffer *b=newBuffer(c);
+     if(!b)status=kIOReturnNoMemory;
+     else if(sparse)status=hollow(b,bytes,kept);
+     else {
+         b->made=made;
+         b->access={ArmSmmu4KRead|(request.flags&GpuBoGpuReadOnly?0u:unsigned(ArmSmmu4KWrite)),cached};
+-        status=made?b->memory.create(bytes,config_.output_bits,cached):b->memory.importTask(task,request.object,bytes,config_.output_bits);
+-        if(!status)status=config_.space->reserve(&b->range,bytes,kept);
++        if(probe)probe->stage=GpuAllocationStage::Descriptor;
++        status=made?b->memory.create(bytes,config_.output_bits,cached):b->memory.importTask(task,request.object,bytes,config_.output_bits,probe);
++        if(!status && probe)probe->stage=GpuAllocationStage::Reserve;
++        if(!status)status=config_.space->reserve(&b->range,bytes,kept,probe);
+     }
+     if(status) {
+         if(charged)refund(charged);
+-    } else if(backed)status=back(b);
++    } else if(backed)status=back(b,probe);
+     else if(!sparse)b->wanted=b->applied=GpuPurge::Empty;
++    if(!status && probe)probe->stage=GpuAllocationStage::CpuMap;
+     if(!status && made && !(request.flags&(GpuBoNoCpu|GpuBoSparse)) &&
+         !(b->cpu=config_.services.map(b->memory.descriptor(),task,cached,&out->cpu)))status=kIOReturnNoMemory;
+     if(!status) {
+         GpuHeld held(lock_);
++        if(probe)probe->stage=GpuAllocationStage::Handle;
+         out->iova=b->range.iova;out->bytes=bytes;
+         /* Last: a program that guesses the handle may close it from here on. */
+         out->handle=c->closed?0:addHandleLocked(c,GpuHandleEntry::Buffer,b);
+@@ -163,7 +178,7 @@
+         if(b)destroy(b);
+         bury();
+         *out={};
+-    }
++    } else if(probe)probe->stage=GpuAllocationStage::Done;
+     return status;
+ }
+ void GpuDevice::whenIdleLocked(GpuBuffer *b)
+--- a/kernel/GpuUserClient.cpp
++++ b/kernel/GpuUserClient.cpp
+@@ -120,6 +120,7 @@
+     proc_name(proc_selfpid(),name,sizeof name);        /* for the log lines */
+     connection_=gDevice->open(static_cast<GpuPage *>(page->getBytesNoCopy()),page,proc_selfpid(),name,callerIsRenderServer());
+     if(!connection_) {page->release();return kIOReturnNoMemory;}
++    if(!connection_->render_server)connection_->slots.page->reserved[0]=GpuAllocationProbeV1;
+     return (page_=page->createMappingInTask(task,0,kIOMapAnywhere|kIOMapReadOnly))?kIOReturnSuccess:kIOReturnNoMemory;
+ }
+ void AGXDeviceUserClient::close()
+@@ -153,6 +154,18 @@
+         {sizeof(GpuEventCreate),sizeof(GpuEventCreated)},{sizeof(GpuHandle),sizeof(GpuPort)},{sizeof(GpuPoint),0},
+         {Arrays,sizeof(GpuSubmitted)},{Arrays,0},{sizeof(GpuHandle),0},{sizeof(GpuWindow),sizeof(GpuWindow)},
+         {sizeof(GpuWindowImage),sizeof(GpuWindowImage)},{Arrays,sizeof(GpuSubmitted)}};
++    /* Isolated compute profile only. Keep the status in the same synchronous
++       reply as its charge snapshot, even on failure. Never retry a request. */
++    if(method==GpuMethodBoCreate && in_bytes==sizeof(GpuBoCreate) && out_bytes==sizeof(GpuAllocationReply) &&
++        !connection_->render_server && in && out) {
++        GpuBoCreate create;
++        memcpy(&create,in,sizeof create);
++        if(create.source==GpuBoSurface || create.flags&(GpuBoSparse|GpuBoUnbacked))return kIOReturnBadArgument;
++        GpuAllocationReply result{};
++        result.status=gDevice->createBo(connection_,task_,create,&result.created,&result);
++        memcpy(out,&result,sizeof result);
++        return kIOReturnSuccess;
++    }
+     if(method>=GpuMethodCount)return kIOReturnUnsupported;
+     if((sizes[method].in!=Arrays && in_bytes!=sizes[method].in) || out_bytes!=sizes[method].out)return kIOReturnBadArgument;
+     const auto request=[in]<class T>(T *v) {memcpy(v,in,sizeof *v);};
+--- a/kernel/GpuSpace.h
++++ b/kernel/GpuSpace.h
+@@ -30,7 +30,7 @@
+
+     /* The lowest free addresses of the pool, 64 KiB aligned and never across a 4 GiB line, which the firmware cannot fetch over. Refused
+      * when less than kept would be left. */
+-    IOReturn reserve(GpuRange *,uint64_t bytes,uint64_t kept=0);
++    IOReturn reserve(GpuRange *,uint64_t bytes,uint64_t kept=0,GpuAllocationReply *probe=nullptr);
+     IOReturn reserveAt(GpuRange *,uint64_t iova,uint64_t bytes);
+     IOReturn map(GpuRange *,const GpuMemory &,GpuAccess);
+     /* The one page of the object, all over the range. */
+--- a/kernel/GpuSpace.cpp
++++ b/kernel/GpuSpace.cpp
+@@ -145,11 +145,13 @@
+     ranges_[at]=range;++count_;
+     return kIOReturnSuccess;
+ }
+-IOReturn GpuSpace::reserve(GpuRange *range,uint64_t bytes,uint64_t kept)
++IOReturn GpuSpace::reserve(GpuRange *range,uint64_t bytes,uint64_t kept,GpuAllocationReply *probe)
+ {
+     if(range->bytes || !bytes || bytes%GpuPageSize || bytes>GpuMemoryMaxBytes)return kIOReturnBadArgument;
+     GpuHeld held(lock_);
++    if(probe)probe->stage=GpuAllocationStage::VaCapacity;
+     if(taken_+bytes+kept>config_.pool_end-config_.pool_start)return kIOReturnNoResources;
++    if(probe)probe->stage=GpuAllocationStage::VaGap;
+     uint64_t iova=hint_;
+     size_t at=after(iova);
+     for(;;) {
+@@ -160,6 +162,7 @@
+         if(end>iova)iova=end;
+         ++at;
+     }
++    if(probe)probe->stage=GpuAllocationStage::VaMetadata;
+     const IOReturn status=insert(range,at);
+     if(status)return status;
+     range->iova=iova;range->bytes=bytes;taken_+=bytes;

@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Summarize one isolated allocation_run.sh series, including aborted attempts."""
+from collections import Counter
+import argparse
+import json
+import re
+from pathlib import Path
+
+ORDER = ("a1", "b1", "b2", "a2")
+UNKNOWN = "unknown"
+
+
+def delta(values):
+    if len(values) < 2 or any(a > b for a, b in zip(values, values[1:])):
+        return UNKNOWN
+    return values[-1] - values[0]
+
+
+def counters(monitor):
+    samples = re.findall(r"^wired (\d+) MiB of (\d+), .*faults (\d+)", monitor, re.M)
+    wired = [int(w) for w, _, _ in samples]
+    peak = max(wired, default=UNKNOWN)
+    result = dict(samples=len(samples), wired_peak_mib=peak,
+                  wired_start_mib=wired[0] if wired else UNKNOWN,
+                  wired_end_mib=wired[-1] if wired else UNKNOWN,
+                  wired_delta_mib=wired[-1] - wired[0] if len(wired) >= 2 else UNKNOWN,
+                  peak_to_end_mib=peak - wired[-1] if len(wired) >= 2 else UNKNOWN,
+                  limits_mib=sorted({int(b) for _, b, _ in samples}),
+                  faults=delta([int(f) for _, _, f in samples]))
+    rows = [line for line in monitor.splitlines() if line.startswith("lost ")]
+    for key in ("lost", "recoveries", "jobs_replayed", "jobs_failed", "failures", "watchdog"):
+        values = [re.search(rf"(?:^| ){key} (\d+)(?: |$)", row) for row in rows]
+        name = "gpu_failures" if key == "failures" else key
+        result[name] = (delta([int(v[1]) for v in values])
+                        if len(rows) == len(samples) and all(values) else UNKNOWN)
+    return result
+
+
+def output_status(runs):
+    if len(runs) < 2:
+        return UNKNOWN
+    pairs = {(run["png_sha256"], run["latent_sha256"]) for run in runs}
+    if any(UNKNOWN in pair for pair in pairs):
+        return UNKNOWN
+    return "match" if len(pairs) == 1 else "different"
+
+
+def summarize(log, monitor, mode):
+    lines = log.splitlines()
+    config = f"GPUALLOC_CONFIG residency={mode} original=1 gpu_only=1"
+    for prefix, expected in (("GPUALLOC_CONFIG", config), ("GPUPROFILE", "GPUPROFILE apple7=1 rate=0"),
+                             ("INPUT", "INPUT 1 70017, 5.5,"), ("ISOLATED", "ISOLATED")):
+        if [s for s in lines if s.startswith(prefix)] != [expected]:
+            raise ValueError(f"missing or mixed {prefix}")
+    if not lines or not re.fullmatch(r"RESULT=\d+", lines[-1]):
+        raise ValueError("missing process exit")
+    status = int(lines[-1].split("=")[1])
+    result = counters(monitor)
+    phase = "before_unet1_end"
+    seen = set()
+    failures = []
+    unmaps = 0
+    admissions = Counter()
+    admitted_bytes = Counter()
+    remaps = failed = moved = unobserved = 0
+    for line in lines:
+        if line == "UNET1_OK":
+            if phase != "before_unet1_end":
+                raise ValueError("duplicate UNet marker")
+            phase = "unet2"
+        elif line == "UNET2_OK":
+            if phase != "unet2":
+                raise ValueError("missing or duplicate UNet marker")
+            phase = "after_unet2"
+        elif line.startswith("GPURESIDENT admission="):
+            if not mode:
+                raise ValueError("unexpected residency event")
+            fields = dict(item.split("=", 1) for item in line.split()[1:])
+            admissions[fields["admission"]] += 1
+            admitted_bytes[fields["admission"]] += int(fields["bytes"])
+        elif line.startswith("GPUALLOC "):
+            row = dict(item.split("=", 1) for item in line.split()[1:])
+            seq = int(row["seq"])
+            if seq <= 0 or seq in seen or row["ok"] not in ("0", "1"):
+                raise ValueError("invalid allocation event")
+            seen.add(seq)
+            if row["ok"] == "0":
+                failures.append(dict(phase=phase, **{key: row[key] for key in
+                                ("seq", "kind", "bytes", "bo_bytes", "available", "stage", "rc")}))
+            if row["kind"] in ("remap", "unmap") and not mode:
+                raise ValueError("residency disabled")
+            if row["kind"] == "unmap":
+                unmaps += row["ok"] == "1"
+            if row["kind"] == "remap":
+                remaps += row["ok"] == "1"
+                failed += row["ok"] == "0"
+                moved += row["ok"] == "1" and row["same_va"] == "0"
+                unobserved += row["ok"] == "1" and row["same_va"] == UNKNOWN
+    if not seen or max(seen) != len(seen):
+        raise ValueError("allocation trace missing or incomplete")
+    saved = re.findall(r"^SAVED ([0-9.]+)s$", log, re.M)
+    wall = re.findall(r"^real +([0-9.]+)$", log, re.M)
+    complete = status == 0 and phase == "after_unet2" and "PNG_OK" in lines and len(saved) == 1
+    for key in ("PNG", "LATENT"):
+        hashes = re.findall(rf"^{key}_SHA256=([0-9a-f]{{64}})$", log, re.M)
+        result[key.lower() + "_sha256"] = hashes[0] if len(hashes) == 1 else UNKNOWN
+    result.update(admissions=dict(admissions), admission_bytes=dict(admitted_bytes),
+                  unmap_requests=unmaps,
+                  stopped="GPURESIDENT state=stopped" in lines,
+                  residency=mode, exit=status, complete=complete, failures=failures,
+                  remaps=remaps, remap_failed=failed, changed_va=moved if not unobserved else UNKNOWN,
+                  wall_s=float(wall[0]) if len(wall) == 1 else UNKNOWN,
+                  saved_s=float(saved[0]) if complete else UNKNOWN)
+    return result
+
+
+def compare(root, partial=False):
+    identity = (root / ("a1.id" if partial else "end.id")).read_text().strip()
+    if not re.fullmatch("[0-9a-f]{64}", identity):
+        raise ValueError("missing identity")
+    runs = {}
+    for name in ORDER:
+        if partial and not (root / f"{name}.log").exists():
+            if any((root / f"{later}.log").exists() for later in ORDER[ORDER.index(name) + 1:]):
+                raise ValueError("gap in run series")
+            break
+        if (root / f"{name}.id").read_text().strip() != identity:
+            raise ValueError("driver, boot, application or input changed")
+        runs[name] = summarize((root / f"{name}.log").read_text(),
+                               (root / f"{name}.mon").read_text(), int(name.startswith("b")))
+    if not runs:
+        raise ValueError("no attempts recorded")
+    if (root / "end.id").exists() and (root / "end.id").read_text().strip() != identity:
+        raise ValueError("changed final identity")
+    if len({n for run in runs.values() for n in run["limits_mib"]}) > 1:
+        raise ValueError("GPU budget changed")
+    completion = {}
+    for mode in (0, 1):
+        samples = [row for row in runs.values() if row["residency"] == mode]
+        completion["on" if mode else "off"] = (
+            f'{sum(row["complete"] for row in samples)}/{len(samples)}' if samples else UNKNOWN)
+    successful = [row for row in runs.values() if row["complete"]]
+    on = [row for row in successful if row["residency"]]
+    off = [row for row in successful if not row["residency"]]
+    exercised = all(k in runs and runs[k]["unmap_requests"] > 0 and runs[k]["remaps"] > 0
+                    for k in ("b1", "b2"))
+    return dict(identity=identity, full_series=not partial, missing=[k for k in ORDER if k not in runs],
+                completion=completion,
+                repeated_on=output_status(on),
+                against_off=output_status(successful) if on and off else UNKNOWN,
+                remapped_in_both=exercised, runs=runs)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--partial", action="store_true", help="report interrupted attempts without accepting the series")
+    mode.add_argument("--run", choices=ORDER, help="inspect one finished run without accepting a mixed/incomplete series")
+    args = parser.parse_args()
+    if args.run:
+        report = summarize((args.directory / f"{args.run}.log").read_text(),
+                           (args.directory / f"{args.run}.mon").read_text(), int(args.run.startswith("b")))
+    else:
+        report = compare(args.directory, args.partial)
+    print(json.dumps(report, indent=2))

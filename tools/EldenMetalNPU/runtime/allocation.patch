@@ -1,0 +1,240 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+--- a/driver/Buffer.h
++++ b/driver/Buffer.h
+@@ -21,6 +21,7 @@
+     BindingAddress _address;
+     std::unique_ptr<elden::residency::Mapping> _mapping;
+     std::unique_ptr<elden::residency::PageOwner> _pages;
++    uint64_t _previousMapping;  // only compared locally; never logged
+     NSUInteger _length;
+     VkDeviceSize _memoryOffset;                        // of its first byte in the VkDeviceMemory
+     std::unique_ptr<SparseTiles> _sparse;              // null for a buffer with memory of its own
+--- a/driver/Buffer.mm
++++ b/driver/Buffer.mm
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "AllocationProfile.h"
+ #import "Buffer.h"
+ #import "Heap.h"
+ #import "Sparse.h"
+@@ -17,14 +18,18 @@
+
+ - (instancetype)initWithDevice:(AdrenoDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options {
+     if (!length || length > device->_gpu->limits.maxBufferBytes) {
++        elden::allocation::Request("buffer", length, UINT64_MAX).finish(false, "validate", device->_gpu->limits.workingSetBytes);
+         logRefusal([NSString stringWithFormat:@"a buffer of %lu bytes", length]);
+         return nil;
+     }
++    const bool priv = storageMode(options) == MTLStorageModePrivate;
++    elden::allocation::Request trace(priv ? "private_buffer" : "buffer", length, bufferAlignment);
+     AdrenoMemory *memory = [AdrenoMemory allocate:length
+                                         alignment:bufferAlignment
+                                           options:options
+                                           tracked:isTracked(options)
+                                            device:device];
++    trace.finish(memory != nil, "allocate", device->_gpu->limits.workingSetBytes);
+     if (!memory) return nil;
+     self = [self initInHeapOf:device memory:memory length:length options:options];
+     [self bindAtOffset:0];
+@@ -38,6 +43,7 @@
+                    deallocator:(void (^)(void *, NSUInteger))deallocator {
+     const MTLStorageMode storage = storageMode(options);
+     if (!length || (storage != MTLStorageModeShared && storage != MTLStorageModeManaged)) {
++        elden::allocation::Request("nocopy", length, UINT64_MAX).finish(false, "validate", device->_gpu->limits.workingSetBytes);
+         logRefusal([NSString stringWithFormat:@"a buffer over %lu bytes, storage mode %lu", length, storage]);
+         return nil;
+     }
+@@ -61,6 +67,9 @@
+             }
+         }
+     }
++    if (profile && length >= (1u<<20) && elden::allocation::enabled())
++        fprintf(stderr, "GPURESIDENT admission=%s bytes=%lu\n",
++                !isTracked(options) ? "untracked" : identity.object ? "candidate" : reason, length);
+     AdrenoMemory *memory = [AdrenoMemory importBytes:bytes
+                                               length:length
+                                              tracked:isTracked(options)
+@@ -90,13 +99,19 @@
+                 elden::residency::privatePages(base, a.bytes, elden::residency::Phase::Restore, expected) == expected;
+         };
+         adreno::Allocation fresh{};
++        elden::allocation::Request trace("remap", self->_length, vm_page_size);
+         if (!valid()) {
++            trace.finish(false, "identity_or_lost", gpu->limits.workingSetBytes);
+             elden::residency::stopped.store(true);
+             return false;
+         }
+         const auto rc = adreno::importPages(gpu, reinterpret_cast<void *>(base), a.bytes, &fresh);
+-        if (rc) return false;
++        if (rc) {
++            trace.finish(false, "import", gpu->limits.workingSetBytes, uint32_t(rc));
++            return false;
++        }
+         if (!fresh.address || fresh.bytes != a.bytes || !valid()) {
++            trace.finish(false, "identity_or_lost", gpu->limits.workingSetBytes);
+             adreno::free(gpu, fresh);
+             elden::residency::stopped.store(true);
+             return false;
+@@ -104,6 +119,7 @@
+         a.memory = fresh.memory;
+         a.address = fresh.address + a.offset;
+         self->_address.value = a.address;
++        trace.finish(true, "import", gpu->limits.workingSetBytes, 0, a.address == self->_previousMapping ? "1" : "0");
+         return true;
+     });
+ }
+@@ -113,7 +129,9 @@
+         if (adreno::lost(_device->_gpu)) return elden::residency::Identity{};
+         return elden::residency::privatePages(uintptr_t(a.contents) - a.offset, a.bytes, elden::residency::Phase::Release, expected);
+     }, [&] {
++        _previousMapping = a.address;
+         adreno::free(_device->_gpu, a);
++        elden::allocation::Request("unmap", _length, vm_page_size).finish(true, "release", _device->_gpu->limits.workingSetBytes);
+         a.memory = VK_NULL_HANDLE;
+         a.address = _address.value = 0;
+     });
+--- a/driver/Memory.mm
++++ b/driver/Memory.mm
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "AllocationProfile.h"
+ #import "Memory.h"
+ #import "Heap.h"
+
+@@ -87,7 +88,10 @@
+     AdrenoMemory *memory = [[self alloc] initWithDevice:device tracked:tracked];
+     const uintptr_t offset = uintptr_t(bytes) & vm_page_mask;
+     char *pages = static_cast<char *>(bytes) - offset;
+-    if (const kern_return_t failed = adreno::importPages(device->_gpu, pages, mach_vm_round_page(offset + length), &memory->_allocation)) {
++    elden::allocation::Request trace("nocopy", length, vm_page_size);
++    const auto failed = adreno::importPages(device->_gpu, pages, mach_vm_round_page(offset + length), &memory->_allocation);
++    trace.finish(!failed, "import", device->_gpu->limits.workingSetBytes, uint32_t(failed));
++    if (failed) {
+         logRefusal([NSString stringWithFormat:@"%lu bytes of the client's: %#x", length, failed]);
+         return nil;
+     }
+--- a/driver/Heap.mm
++++ b/driver/Heap.mm
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "AllocationProfile.h"
+ #import "Heap.h"
+ #import "AccelerationStructure.h"
+ #import "Buffer.h"
+@@ -39,7 +40,9 @@
+     _lock = OS_UNFAIR_LOCK_INIT;
+     const MTLResourceOptions options = descriptor.resourceOptions;
+     constexpr NSUInteger alignment = 4096;             // the most an image asks for
++    elden::allocation::Request trace("heap", descriptor.size, alignment);
+     _memory = [AdrenoMemory allocate:_size alignment:alignment options:options tracked:isTracked(options, false) device:device];
++    trace.finish(_memory != nil, "heap_backing", device->_gpu->limits.workingSetBytes);
+     if (!_memory) return nil;
+     if (sparse)
+         for (NSUInteger tile = _size / bytesOf(_page); tile--;) _freeTiles.push_back(uint32_t(tile));
+@@ -116,6 +119,8 @@
+     if (found != nowhere) _live[(__bridge const void *)resource] = {found, size.size};
+     os_unfair_lock_unlock(&_lock);
+     if (found == nowhere) {
++        elden::allocation::Request("suballocation", size.size, size.align).finish(
++            false, offset == nowhere ? "heap_gap" : "heap_offset", _device->_gpu->limits.workingSetBytes);
+         logRefusal(@"a resource that the room in its heap is too small for");
+         return nowhere;
+     }
+--- a/driver/Recording.mm
++++ b/driver/Recording.mm
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #import "Recording.h"
++#include "AllocationProfile.h"
+ #import "Events.h"
+ #import "MeshDraws.h"
+
+@@ -143,6 +144,8 @@
+ #endif
+     // Queue retirement runs once, after the final segment and native checks.
+     if (!ran && !_failure) elden::residency::stopped.store(true);
++    if (!ran && !_failure && elden::residency::enabled() && elden::allocation::enabled())
++        fprintf(stderr, "GPURESIDENT state=stopped\n");
+     computeUses.finish();
+     upkeep.release();
+     hazards.clear();
+--- a/driver/Device.mm
++++ b/driver/Device.mm
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "AllocationProfile.h"
+ #import "Device.h"
+ #ifdef ELDEN_NPU_RELEASE
+ #include "elden/runtime/Unified.h"
+@@ -114,6 +115,9 @@
+ #endif
+                          self.limits->maxTotalComputeThreadsPerThreadgroup>=1024;
+ #ifdef ELDEN_GPU_PROFILE
++    if (elden::allocation::enabled())
++        fprintf(stderr,"GPUALLOC_CONFIG residency=%u original=%u gpu_only=1\n",
++                unsigned(elden::residency::enabled()), unsigned(elden::allocation::originalGrid()));
+     fprintf(stderr,"GPUPROFILE apple7=%u rate=%u\n",unsigned([self supportsFamily:MTLGPUFamilyApple7]),elden::compute::sampleRate());
+ #endif
+ #endif
+--- a/driver/Dispatches.mm
++++ b/driver/Dispatches.mm
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "AllocationProfile.h"
+ #import "Dispatches.h"
+ #import "IndirectCommands.h"
+
+@@ -151,6 +152,10 @@
+         _arguments.written();
+     }
+ #if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
++    if (elden::allocation::originalGrid()) {
++        adreno::dispatch(commands, dispatch);
++        return;
++    }
+     using namespace elden::compute;
+     // An indirect region may be filled by another command. Imageblocks,
+     // dynamic strides and tile data must keep their original dispatch.
+--- a/backend/kernel.cc
++++ b/backend/kernel.cc
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "AllocationProfile.h"
+ #include "kernel.h"
+ #include "../shader_abi.h"
+
+@@ -21,9 +22,33 @@
+ const GpuPage *page() { return reinterpret_cast<const GpuPage *>(facts.page); }
+
+ kern_return_t call(GpuMethod method, const void *in, size_t inBytes, void *out, size_t outBytes) {
++    auto *trace = elden::allocation::enabled() ? elden::allocation::Request::active : nullptr;
++    const auto *bo = static_cast<const GpuBoCreate *>(in);
++    const bool record = trace && method == GpuMethodBoCreate && inBytes == sizeof(GpuBoCreate) &&
++                        outBytes == sizeof(GpuBoCreated) && out && bo && bo->source != GpuBoSurface &&
++                        !(bo->flags & (GpuBoSparse | GpuBoUnbacked));
++    if (record) {
++        trace->called = true;
++        trace->boBytes = bo->bytes;
++        trace->reply = {};
++        // A stock kernel always gets its original call. Never retry an allocation.
++        if (page()->reserved[0] == GpuAllocationProbeV1) {
++            size_t size = sizeof trace->reply;
++            const auto result = IOConnectCallMethod(connection, method, nullptr, 0, in, inBytes, nullptr, nullptr,
++                                                    &trace->reply, &size);
++            if (result || size != sizeof trace->reply) {
++                trace->reply = {};
++                trace->reply.status = result ? result : kIOReturnBadMessageID;
++            }
++            if (!trace->reply.status) std::memcpy(out, &trace->reply.created, outBytes);
++            return trace->reply.status;
++        }
++    }
+     size_t returned = outBytes;
+     kern_return_t result = IOConnectCallMethod(connection, method, nullptr, 0, in, inBytes, nullptr, nullptr, out, out ? &returned : nullptr);
+-    return result == KERN_SUCCESS && returned != outBytes ? kIOReturnBadMessageID : result;
++    if (result == KERN_SUCCESS && returned != outBytes) result = kIOReturnBadMessageID;
++    if (record) trace->reply.status = result;
++    return result;
+ }
+
+ }  // namespace kernel
