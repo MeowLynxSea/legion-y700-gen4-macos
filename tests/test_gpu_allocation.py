@@ -60,6 +60,32 @@ RESULT=0
             with self.assertRaises(ValueError):
                 compare(root, partial=True)
 
+    def test_heap_pair_is_separate_from_abba(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            event = "GPUTABLES path=sparse bytes=3221225472 prepare_rc=0 same_va=1 rc=0"
+            log = self.log.replace("SAVED", event + "\nSAVED")
+            for name in ("b1", "b2", "end"):
+                (root / (name + ".id")).write_text("d" * 64)
+            for name in ("b1", "b2"):
+                (root / (name + ".log")).write_text(log)
+                (root / (name + ".mon")).write_text(self.monitor)
+            result = compare(root, heap_pair=True)
+            self.assertEqual(result["completion"], {"off": "unknown", "on": "2/2"})
+            self.assertEqual(result["runs"]["b2"]["tables"][0]["same_va"], "1")
+            self.assertEqual(result["repeated_on"], "unknown")
+            kernel = "GPUTABLES path=kernel bytes=3221225472 missing_pages=1539 rc=0"
+            for bad in ("", kernel, event + " addr=123", event.replace("rc=0", "rc=1")):
+                (root / "b2.log").write_text(log.replace(event, bad))
+                with self.assertRaises(ValueError):
+                    compare(root, heap_pair=True)
+            (root / "b1.log").write_text(log.replace(event, kernel))
+            (root / "b2.log").write_text(log.replace(event, kernel))
+            self.assertEqual(compare(root, heap_pair=True)["runs"]["b1"]["tables"][0]["missing_pages"], "1539")
+            (root / "a1.log").write_text(log)
+            with self.assertRaises(ValueError):
+                compare(root, heap_pair=True)
+
     def test_invalid_or_incomplete(self):
         for old, new in (("apple7=1", "apple7=0"), ("original=1", "original=0"), ("70017", "1"),
                          ("gpu_only=1", "gpu_only=0"), ("RESULT=0", ""), ("seq=1", "seq=2")):

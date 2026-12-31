@@ -69,6 +69,41 @@ int main() {
         CHECK(Request::active == (elden::allocation::enabled() ? &outer : nullptr));
         outer.finish(false, "heap_backing", 6 * Page);
     }
+    {
+        constexpr uint64_t heap = 3ULL << 30;
+        Rig rig(8ULL << 30, 1ULL << 30);
+        Client client(rig);
+        const GpuBoCreate create{0, heap, GpuBoNew, GpuBoNoCpu};
+        const auto baseline = ram.resident();
+        auto attempt = [&](bool early, size_t limit, IOReturn expected) {
+            GpuHeapTableReply result{};
+            auto &a = result.allocation;
+            contiguousLimit = limit;
+            const auto rc = rig.device.createBo(client.c, &client.task, create, &a.created,
+                                                &a, early ? &result.missingPages : nullptr);
+            contiguousLimit = SIZE_MAX;
+            CHECK(rc == expected && a.charged == heap && a.wired == 0);
+            CHECK(a.budget == (8ULL << 30) && a.available == (7ULL << 30));
+            CHECK(a.stage == (rc ? S::TableGrowth : S::Done));
+            CHECK(early ? result.missingPages > 0 && result.missingPages != UINT64_MAX
+                        : result.missingPages == UINT64_MAX);
+            if (rc) CHECK(!a.created.handle && !a.created.iova);
+            else {
+                CHECK(a.created.handle && a.created.bytes == heap);
+                CHECK(!rig.device.closeHandle(client.c, a.created.handle));
+            }
+            rig.settle();
+            if (rc) CHECK(ram.resident() == baseline);
+            else CHECK(ram.resident() <= baseline + 4096);
+        };
+        // Reject every chunk size after wiring, then even before wiring.
+        // Both failures must release the full charge and the unpublished VA.
+        attempt(false, baseline + 4096, kIOReturnNoMemory);
+        attempt(true, 0, kIOReturnNoMemory);
+        attempt(true, baseline + 4096, kIOReturnSuccess);
+        // A warmed range also works with the original ordering.
+        attempt(false, 0, kIOReturnSuccess);
+    }
     HostShutdown();
     return failures != 0;
 }

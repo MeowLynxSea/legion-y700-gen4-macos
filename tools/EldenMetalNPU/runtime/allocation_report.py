@@ -59,6 +59,7 @@ def summarize(log, monitor, mode):
     phase = "before_unet1_end"
     seen = set()
     failures = []
+    tables = []
     unmaps = 0
     logical_bytes = Counter()
     admissions = Counter()
@@ -74,6 +75,12 @@ def summarize(log, monitor, mode):
             if phase != "unet2":
                 raise ValueError("missing or duplicate UNet marker")
             phase = "after_unet2"
+        elif line.startswith("GPUTABLES"):
+            if not re.fullmatch(r"GPUTABLES path=(sparse bytes=\d+ prepare_rc=\d+ same_va=(0|1|unknown)"
+                                r"|kernel bytes=\d+ missing_pages=(\d+|unknown)) rc=\d+", line):
+                raise ValueError("invalid heap table event")
+            row = dict(item.split("=", 1) for item in line.split()[1:])
+            tables.append(dict(phase=phase, **row))
         elif line.startswith("GPURESIDENT event="):
             if not mode:
                 raise ValueError("unexpected residency event")
@@ -113,7 +120,7 @@ def summarize(log, monitor, mode):
     for key in ("PNG", "LATENT"):
         hashes = re.findall(rf"^{key}_SHA256=([0-9a-f]{{64}})$", log, re.M)
         result[key.lower() + "_sha256"] = hashes[0] if len(hashes) == 1 else UNKNOWN
-    result.update(events=dict(events), admissions=dict(admissions), admission_bytes=dict(admitted_bytes),
+    result.update(tables=tables, events=dict(events), admissions=dict(admissions), admission_bytes=dict(admitted_bytes),
                   unmap_requests=unmaps, unmap_logical_bytes=logical_bytes["unmap"],
                   remap_logical_bytes=logical_bytes["remap"],
                   stopped="GPURESIDENT state=stopped" in lines,
@@ -124,20 +131,32 @@ def summarize(log, monitor, mode):
     return result
 
 
-def compare(root, partial=False):
-    identity = (root / ("a1.id" if partial else "end.id")).read_text().strip()
+def compare(root, partial=False, heap_pair=False):
+    order = ("b1", "b2") if heap_pair else ORDER
+    if heap_pair and any((root / (a + ".log")).exists() for a in ("a1", "a2")):
+        raise ValueError("unexpected controls in heap pair")
+    identity = (root / (f"{order[0]}.id" if partial else "end.id")).read_text().strip()
     if not re.fullmatch("[0-9a-f]{64}", identity):
         raise ValueError("missing identity")
     runs = {}
-    for name in ORDER:
+    for name in order:
         if partial and not (root / f"{name}.log").exists():
-            if any((root / f"{later}.log").exists() for later in ORDER[ORDER.index(name) + 1:]):
+            if any((root / f"{later}.log").exists() for later in order[order.index(name) + 1:]):
                 raise ValueError("gap in run series")
             break
         if (root / f"{name}.id").read_text().strip() != identity:
             raise ValueError("driver, boot, application or input changed")
         runs[name] = summarize((root / f"{name}.log").read_text(),
                                (root / f"{name}.mon").read_text(), int(name.startswith("b")))
+        run = runs[name]
+        if not heap_pair and run["tables"]:
+            raise ValueError("heap table event in residency control series")
+        if heap_pair and run["complete"] and not any(
+                t["phase"] == "after_unet2" and t["bytes"] == str(3 << 30) and t["rc"] == "0"
+                for t in run["tables"]):
+            raise ValueError("missing successful decoder heap event")
+    if len({t["path"] for row in runs.values() for t in row["tables"]}) > 1:
+        raise ValueError("heap table path changed")
     if not runs:
         raise ValueError("no attempts recorded")
     if (root / "end.id").exists() and (root / "end.id").read_text().strip() != identity:
@@ -160,7 +179,8 @@ def compare(root, partial=False):
     latent_status = UNKNOWN
     if len(latents) == 2 and UNKNOWN not in latents:
         latent_status = "match" if latents[0] == latents[1] else "different"
-    return dict(identity=identity, full_series=not partial, missing=[k for k in ORDER if k not in runs],
+    return dict(identity=identity, series="heap_pair" if heap_pair else "abba", full_series=not partial,
+                missing=[k for k in order if k not in runs],
                 completion=completion,
                 repeated_on=output_status(on), repeated_on_latent=latent_status,
                 against_off=output_status(successful) if on and off else UNKNOWN,
@@ -170,6 +190,7 @@ def compare(root, partial=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--heap-pair", action="store_true", help="two residency-on decoder heap trials")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--partial", action="store_true", help="report interrupted attempts without accepting the series")
     mode.add_argument("--run", choices=ORDER, help="inspect one finished run without accepting a mixed/incomplete series")
@@ -178,5 +199,5 @@ if __name__ == "__main__":
         report = summarize((args.directory / f"{args.run}.log").read_text(),
                            (args.directory / f"{args.run}.mon").read_text(), int(args.run.startswith("b")))
     else:
-        report = compare(args.directory, args.partial)
+        report = compare(args.directory, args.partial, args.heap_pair)
     print(json.dumps(report, indent=2))

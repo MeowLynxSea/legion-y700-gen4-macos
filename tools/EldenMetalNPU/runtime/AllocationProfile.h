@@ -18,6 +18,13 @@ inline bool enabled() {
     }();
     return on;
 }
+inline bool heapTables() {
+    static const bool on = [] {
+        const char *value = std::getenv("ELDEN_PROFILE_HEAP_TABLES");
+        return value && !std::strcmp(value, "1");
+    }();
+    return on;
+}
 // Independent of tracing. The old native control still allows vector lowering.
 inline bool originalGrid() {
     static const bool on = std::getenv("ELDEN_PROFILE_ORIGINAL") != nullptr;
@@ -40,6 +47,8 @@ inline const char *stageName(GpuAllocationStage stage) {
     case S::Map: return "smmu_map";
     case S::CpuMap: return "cpu_map";
     case S::Handle: return "handle";
+    case S::TableGrowth: return "smmu_table_growth";
+    case S::TableClose: return "table_close";
     case S::Done: return "done";
     default: return "unknown";
     }
@@ -66,9 +75,9 @@ struct Request {
 
     Request(const char *type, uint64_t size, uint64_t align)
         : kind(type), bytes(size), alignment(align), previous(active) {
-        if (enabled()) active = this;
+        if (enabled() || heapTables()) active = this;
     }
-    ~Request() { if (enabled()) active = previous; }
+    ~Request() { if (enabled() || heapTables()) active = previous; }
     Request(const Request &) = delete;
     Request &operator=(const Request &) = delete;
 

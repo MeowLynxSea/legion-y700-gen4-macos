@@ -422,3 +422,68 @@ env DYLD_INSERT_LIBRARIES="$PWD/select.dylib" ELDEN_PROFILE_ALLOC=1 ELDEN_PROFIL
   ELDEN_PROFILE_ORIGINAL=1 ELDEN_NATIVE_CONTROL=1 ELDEN_PROFILE_RESIDENCY="$mode" \
   ./heap-control "$storage" "$size"
 ```
+
+### P0.1 解码堆页表扩容
+
+#### 拒绝阶段
+
+固定 TurnipMetal `20f51840c8c2849e208c6e60def9065c5ec51d14`。同一台空闲平板、原内核，独立进程不加载模型、不提交命令。以下是调用边界的实测，系统 wired 页数为并发采样的全局值，不能用它反推拒绝瞬间的可用预算。
+
+1. 64 MiB 直接创建、导入和先留地址再 Keep 均成功。3 GiB 直接创建和外部页导入都返回 `0xe00002bd`。同大小的 `GpuBoNoCpu | GpuBoUnbacked` 创建成功，给它发 Keep 才返回该错误。先单独建一次同大小的 sparse BO，页表计数从 16332 增至 21672 KiB，释放后再 Keep 成功。
+2. [双地址探针](runtime/test_heap_stages.mm) 的原始实测版同时留出 A、B 两个 3 GiB 范围。A 已有页表，B 尚需扩容。对 B 同一句柄两次 Keep 都返回 `0xe00002bd`，第一次系统固定页数从 469336 升至 1260394，再回到 469136。两次页表计数均未增加。释放 B 后 A 的 Keep 成功，GPU wired 从 172 增至 3244 MiB。
+3. 保持 A 已固定，创建不需要 3 GiB 数据页的 sparse BO 也返回 `0xe00002bd`，页表仍为 21672 KiB。将 A 置 Empty 并保留其地址，再创建 sparse BO 成功，耗时 38.68 秒。页表增至 27828 KiB。关闭后重新留出 B，两个成功请求都在进程内比对为原 B 地址。Keep 用时 470445 微秒，关闭后 wired 回到 172 MiB。未记录地址。
+
+**定位**　与源码交叉核对，共同拒绝点指向 `GpuSpace::mapRuns → grow → addChunk → GpuMemory::allocate(contiguous=true)`。Keep 的地址和描述符已在手，普通预算或 VA 容量拒绝会返回 `0xe00002be`。sparse 的 hollow → fill 复用已存在的单页，无需固定整堆或建立整堆物理段。它在页表填充成功后才分配绑定数组，解除映射时保留页表。两条路径都在需要新表且数据已固定时失败。扩容从 2 MiB 依次降到 512、128 KiB。此定位来自隔离变量和源码，原内核没有逐行跟踪。具体失败的 IOKit 子调用、是否物理碎片及原图失败瞬间可用预算仍未知。不能仅凭同一错误码归因所有分配失败。
+
+#### 修复范围与回退
+
+* 仅隔离 profile 显式设置 `ELDEN_PROFILE_HEAP_TABLES=1`。限普通新建 heap 的 BO，至少 1 GiB（每 GiB 的 4 KiB 页映射约需 2 MiB 叶表），不超过单对象和建议工作集。排除导入、表面、稀疏、未绑定及额外标志，不按应用、模型、算子或 shader 选择。日志另由 `ELDEN_PROFILE_ALLOC=1` 控制。
+* **原内核实测路径**　[HeapTables.h](runtime/HeapTables.h) 在同进程内串行化大堆的准备和创建。临时同尺寸 sparse BO 通过现有预算检查，3 GiB 时临时计费 12 MiB。它仅建表，不交给应用，不提交访问。成功关闭后请求等待 20 ms 给异步清理机会，随后仅发一次正常全额分配。准备被拒仍走正常申请，关闭失败则终止并记录 table_close。地址无需相同，返回值始终来自真实堆。跨进程竞争、页表扩容耗时和异步关闭延迟仍可能影响效果。系统字段 `writes to unbound pages: lost` 是 GpuSpace::hollowWrites 选择的丢弃模式，首次建立稀疏映射后可持续显示，不是写入事件计数。监测故障和恢复另用数值接口。
+* **可选隔离内核**　[补丁](runtime/allocation-kernel.patch) 保持普通请求和 72 字节诊断请求顺序。页标识和 80 字节 V2 请求都匹配时，普通计算客户端在原 charge 和 VA 成功后，固定数据页前，按实际范围计算缺少的表页并在地址锁外扩容。映射时仍在锁内重算并预订，竞争不会复用未取得的页。失败走原退款、清理路径。两个诊断版本均可报告 `smmu_table_growth`。V2 无临时 BO，未在平板安装。没有改动上限、桌面预留、回收、调度或渲染路径。
+* 清除开关或设为 0 后重启测试进程即可停用，既有页表可能继续存在。发布驱动未编入该路径。原四轮 ABBA 脚本显式清除新开关。新增 `--heap-pair` 单独测两次开启按需驻留和页表准备的完整出图，不混算此前 ABBA。
+
+#### 原图与回归
+
+实机使用隔离驱动 SHA-256 `0654b24bd216262ed345340f769e789d4e776bb7b2d0f04953f29f01a18c8fab`，两次启动和最终校验的组合摘要均为 `2ff3f9303fa792bd25857f6e9b56d48ab5b11f08e4b90bbf41abeddd9bf3a38b`。相同启动会话、系统组件、Apple7、原签名 WAI-v17、原模型、一步、种子 70017、CFG 5.5。NPU 派单、算子替换、网格计时均关闭。预算 8192 MiB，建议工作集 6144 MiB。设备已有上述探针建立的页表，不能当作两次冷启动。测量未固定频率、温度及缓存状态。
+
+| 轮次 | 保存 / 退出耗时（秒） | wired 起点 → 采样峰值 → 末次 MiB | 样本 | 解除请求 | 重映射成功 / 失败 | 其中 VA 改变 | 页故障 / 恢复 |
+|---|---|---|---:|---:|---|---:|---|
+| b1 | 244.19 / 244.28 | 172 → 5933 → 172 | 80 | 695 | 202 / 0 | 198 | 0 / 0 |
+| b2 | 242.23 / 242.34 | 172 → 5936 → 172 | 79 | 695 | 206 / 0 | 203 | 0 / 0 |
+
+两段 UNet、解码和 PNG 保存均 **2/2**，两次退出码均为 0。解码 3 GiB 和 1 GiB 两笔均为 `path=sparse prepare_rc=0 same_va=1 rc=0`，分配失败、设备丢失、重放、任务及 GPU 失败、看门狗均为零。峰值为约三秒采样下界。两次 PNG SHA-256 都是 `8ca63ba3bf65212b5c650c00b2e703fc515a2181492fc4cd74d6bafe6ac7f5c5`，262144 字节潜变量均为 `50abb2b0af528be10b4e3f59cc287ef2c1edc7efd53fd112d023d89673a95fc8`。两者与重新计算的历史 ac 基准一致。历史基准来自另一版本，未做同驱动关组完整原图对比。此前按需开启、未修页表的两轮在同一阶段失败，完整图片 0/2。
+
+实机私有及共享空堆各测 64 MiB 和 3 GiB，4/4 成功。双队列 12 组共 240/240 份输出匹配。主机 ASan/UBSan 使用固定版本 BO 核心，模拟大堆固定后拒绝连续表块，3 GiB 按原顺序在 TableGrowth 失败，提前扩容成功，未扩容和提前扩容两种失败均验证账目及未发布对象清理。另测临时 BO 拒绝、关闭失败、普通内核及 V1/V2 协商、日志独立关闭、驻留生命周期及 sparse 单测。主机 Metal 16/16 输出、FP32 44 组、FP16 51 组通过。Python 344 项，342 通过、2 跳过。采集模拟覆盖四轮和两轮，以及输出不同、页故障停止。发布构建通过，未检出新开关或诊断字符串。公开 SDK 缺少三个上游私有声明，补入仅用于语法检查的声明后通过 arm64e 检查，未构建或启动完整内核。
+
+**补充冷地址对照**　为排除早期探针已预热的影响，原图结束后用本次提交的 stages cold，在独立进程先保留两个未固定的 3 GiB 地址范围。其余设置相同，只切换页表准备开关，按关 → 开 → 关执行，每次申请一个私有 3 GiB MTLHeap。
+
+| 开关 | 页表 KiB（前 → 后） | 堆结果 | GPU wired MiB（创建后 → 关闭后） |
+|---|---|---|---|
+| 关 | 27828 → 27828 | 0xe00002bd | 172 → 172 |
+| 开 | 27828 → 33984 | 准备与真实堆同 VA，成功 | 3244 → 172 |
+| 再关 | 33984 → 33984 | 成功 | 3244 → 172 |
+
+打开时新增 6156 KiB 表页，正好是 1539 个 4 KiB 页。最后一轮验证表已存在时普通路径也能成功。三个进程之间没有比对原始地址。该对照比单独比较新旧驱动的出图率更能区分页表准备效果。三次无新增故障或恢复。结束后 NPU 仍关闭，系统驱动、插件和缓存身份摘要前缀仍为 `d61768a651ab`、`4c90b60e00fc`、`b2e47437c7dc`。仅清理本轮校验过的临时目录及新建编译缓存。GPU wired 回到 172 MiB，页表计数仍为 33984 KiB，未强制回收或重启。
+
+#### 复测
+
+按上文构建隔离驱动和选择器。独立探针用相同版本头文件构建。设备端只在已授权的空闲隔离环境、NPU 关闭且计数正常时执行。预先检查设备剩余空间。每次使用新目录，原应用签名和模型保持不动。
+
+```sh
+xcrun clang++ -arch arm64 -mmacosx-version-min=14.4 -std=c++20 -O1 -Wall -Wextra -Werror \
+  -fobjc-arc -I"$TURNIPMETAL" "$R/test_heap_stages.mm" -framework Foundation -framework Metal \
+  -framework IOKit -o "$T/profile/stages"
+
+# 设备隔离目录，原图连续运行
+caffeinate -i bash allocation_run.sh "$MODEL_DIR" heap-results --heap-pair
+# 取回 .id、.mon、.log 后在主机生成报告
+python3 -B "$R/allocation_report.py" heap-results --heap-pair
+```
+
+仅需独立空堆对照时，以下命令在隔离目录中以普通测试用户运行，每次先核对空闲状态及错误计数。先关再开，最后再关。前两段地址由未固定数据页的 BO 占用，不能保证第三段一定是冷地址。必须结合页表增量解释结果。不要通过反复扩大 VA 占用来强行复现。另可在只有第一段预热时运行 `./stages pair` 验证 Keep 与 sparse 两条路径。返回 77 表示前提不满足或对照不足。
+
+```sh
+mode=0
+env DYLD_INSERT_LIBRARIES="$PWD/select.dylib" ELDEN_PROFILE_HEAP_TABLES="$mode" \
+  ELDEN_PROFILE_RATE=0 ELDEN_PROFILE_ALLOC=1 ELDEN_PROFILE_ORIGINAL=1 ELDEN_NATIVE_CONTROL=1 ./stages cold
+```

@@ -7,7 +7,7 @@
 constexpr uint64_t GpuAllocationProbeV1 = UINT64_C(0x454c44414c4c0001);
 enum class GpuAllocationStage : uint32_t {
     Unknown, Validate, Charge, Buffer, Descriptor, Prepare, Spans, Reserve,
-    VaCapacity, VaGap, VaMetadata, Map, CpuMap, Handle, Done
+    VaCapacity, VaGap, VaMetadata, Map, CpuMap, Handle, Done, TableGrowth, TableClose
 };
 struct GpuAllocationReply {
     GpuBoCreated created{};
@@ -19,3 +19,13 @@ struct GpuAllocationReply {
     int32_t status = 0;
 };
 static_assert(sizeof(GpuAllocationReply) == 72);
+
+// V2 requests early translation table growth. Only an explicitly opted-in
+// heap uses this reply size. A V1 diagnostic request keeps the old ordering.
+constexpr uint64_t GpuHeapTablesV2 = UINT64_C(0x454c44414c4c0002);
+constexpr uint64_t GpuHeapTableThreshold = UINT64_C(1) << 30;
+struct GpuHeapTableReply {
+    GpuAllocationReply allocation{};
+    uint64_t missingPages = UINT64_MAX;
+};
+static_assert(sizeof(GpuHeapTableReply) == 80);

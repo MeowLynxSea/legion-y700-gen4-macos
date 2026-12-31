@@ -7,7 +7,7 @@ set -euo pipefail
 umask 077
 ulimit -c 0
 export LC_ALL=C
-[[ $# == 2 ]] || { echo 'usage: bash allocation_run.sh MODEL_DIR NEW_RESULTS' >&2; exit 64; }
+[[ $# == 2 || ( $# == 3 && $3 == --heap-pair ) ]] || { echo 'usage: bash allocation_run.sh MODEL_DIR NEW_RESULTS [--heap-pair]' >&2; exit 64; }
 model=$(cd "$1" && pwd)
 owner=$(stat -f %u "$model/wai")
 [[ $owner != 0 && ( $EUID == 0 || $EUID == "$owner" ) ]] || exit 77
@@ -17,7 +17,7 @@ status=/Applications/EldenStatus.app/Contents/MacOS/EldenStatus
 mkdir "$2"
 if [[ $EUID == 0 ]]; then chmod 711 "$2"; fi
 out=$(cd "$2" && pwd -P)
-unset ELDEN_PROFILE_NATIVE ELDEN_PROFILE_TILED ELDEN_PROFILE_RESIDENCY
+unset ELDEN_PROFILE_NATIVE ELDEN_PROFILE_TILED ELDEN_PROFILE_RESIDENCY ELDEN_PROFILE_HEAP_TABLES
 identity() {
     (
         cd "$model"
@@ -49,7 +49,9 @@ idle() {
                                 END {exit (!n || busy)}'
 }
 baseline=
-for name in a1 b1 b2 a2; do
+order=(a1 b1 b2 a2)
+if [[ ${3:-} == --heap-pair ]]; then order=(b1 b2); fi
+for name in "${order[@]}"; do
     idle || stop busy
     if pgrep -x wai >/dev/null || ! npu_off; then exit 75; fi
     # New paths can trigger a fresh ~6 GiB compiled cache plus temporary
@@ -65,11 +67,12 @@ for name in a1 b1 b2 a2; do
     log="$out/$name.log"
     mon="$out/$name.mon"
     identity >"$out/$name.id"
-    cmp "$out/a1.id" "$out/$name.id"
+    cmp "$out/${order[0]}.id" "$out/$name.id"
     idle && ! pgrep -x wai >/dev/null && npu_off || stop busy
     run=(/usr/bin/time -p env)
     if [[ $EUID == 0 ]]; then run=(sudo -n -Hu "#$owner" "${run[@]}"); fi
     flags=(ELDEN_PROFILE_RATE=0 ELDEN_PROFILE_ALLOC=1 ELDEN_PROFILE_ORIGINAL=1 ELDEN_NATIVE_CONTROL=1)
+    if [[ ${3:-} == --heap-pair ]]; then flags+=(ELDEN_PROFILE_HEAP_TABLES=1); fi
     mode=0
     if [[ $name == b* ]]; then flags+=(ELDEN_PROFILE_RESIDENCY=1); mode=1; fi
     sample >"$mon"
@@ -79,7 +82,7 @@ for name in a1 b1 b2 a2; do
         cd "$dir"
         set +e
         "${run[@]}" DYLD_INSERT_LIBRARIES="$lab/select.dylib" "${flags[@]}" ./wai 1 2>&1 |
-            awk '/^GPURESIDENT / || /^GPUALLOC(_CONFIG)? / || /^GPUPROFILE / || /^real [0-9.]+$/ {print}
+            awk '/^GPUTABLES / || /^GPURESIDENT / || /^GPUALLOC(_CONFIG)? / || /^GPUPROFILE / || /^real [0-9.]+$/ {print}
                  /^TEST Metal driver: ExperimentAdrenoDevice / {print "ISOLATED"}
                  $3=="steps," && $4=="seed" && $6=="CFG" {print "INPUT", $2,$5,$7}
                  /Step 1\/1 UNet 1 OK/ {print "UNET1_OK"}
@@ -121,6 +124,7 @@ for name in a1 b1 b2 a2; do
     grep -Fqx 'INPUT 1 70017, 5.5,' "$log"
     if unsafe; then stop counters; fi
     if grep -Eq '^GPURESIDENT state=stopped|kind=remap .* ok=0' "$log"; then stop remap; fi
+    if [[ ${3:-} == --heap-pair ]] && ! grep -qx 'RESULT=0' "$log"; then stop heap_failure; fi
     if grep -qx 'RESULT=0' "$log"; then
         grep -qx UNET2_OK "$log" && grep -q '^SAVED ' "$log" || stop incomplete
         for key in LATENT PNG; do
@@ -134,4 +138,4 @@ for name in a1 b1 b2 a2; do
     fi
 done
 identity >"$out/end.id"
-cmp "$out/a1.id" "$out/end.id"
+cmp "$out/${order[0]}.id" "$out/end.id"

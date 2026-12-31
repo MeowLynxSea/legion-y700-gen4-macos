@@ -5,6 +5,7 @@ set -euo pipefail
 runtime=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+unset ELDEN_PROFILE_HEAP_TABLES
 if [[ $# == 3 ]]; then
     xcrun clang++ -std=c++20 -Wall -Wextra -Werror -DELDEN_ISOLATED_COMPARE -DELDEN_GPU_PROFILE \
         -I"$2/metal" -I"$3" -framework IOKit "$runtime/test_allocation_call.cpp" -o "$out/call"
@@ -13,11 +14,33 @@ if [[ $# == 3 ]]; then
     ELDEN_PROFILE_ALLOC=1 "$out/call" 2>"$out/on"
     grep -q 'available=unknown .*stage=bo_create rc=3758097085' "$out/on"
     grep -q 'available=521 .*stage=wire_prepare rc=3758097085' "$out/on"
+    ! grep -q 'GPUTABLES' "$out/on" || exit 1
+    ELDEN_PROFILE_ALLOC=0 ELDEN_PROFILE_HEAP_TABLES=1 "$out/call" 2>"$out/quiet"
+    test ! -s "$out/quiet"
+    ELDEN_PROFILE_ALLOC=1 ELDEN_PROFILE_HEAP_TABLES=1 "$out/call" 2>"$out/tables"
+    grep -q 'stage=smmu_table_growth rc=3758097085' "$out/tables"
+    grep -q 'stage=table_close' "$out/tables"
+    grep -q 'path=kernel bytes=3221225472 missing_pages=1539' "$out/tables"
+    grep -q 'path=sparse bytes=3221225472 prepare_rc=3758097085 same_va=unknown rc=0' "$out/tables"
 fi
 git -C "$1" archive 20f51840c8c2849e208c6e60def9065c5ec51d14 kernel gpu_abi.h tests/kernel | tar -xf - -C "$out"
 cd "$out"
 git apply --no-index --whitespace=error "$runtime/allocation-kernel.patch"
 cp "$runtime"/{GpuAllocationProbe,AllocationProfile}.h "$runtime/test_allocation.cpp" .
+# Fault injection in the disposable fake allocator only. Refuse contiguous
+# table chunks once the simulated VM has too many resident pages.
+python3 - <<'END'
+from pathlib import Path
+p = Path("tests/kernel/GpuHost.h")
+s = p.read_text()
+needle = "size_t bytes,uint64_t) {return make(options,bytes);}"
+assert s.count(needle) == 1
+p.write_text(s.replace("inline Ram ram;", "inline Ram ram; inline size_t contiguousLimit = SIZE_MAX;")
+             .replace(needle, """size_t bytes,uint64_t) {
+        if ((options & kIOMemoryPhysicallyContiguous) && ram.resident() >= contiguousLimit) return nullptr;
+        return make(options,bytes);
+    }"""))
+END
 mkdir -p host/{IOKit,libkern/c++} obj
 for h in IOKit/{IOTypes,IOReturn,IOLib,IOBufferMemoryDescriptor}.h libkern/c++/OSObject.h; do
     echo '#include "GpuHost.h"' > "host/$h"

@@ -95,6 +95,7 @@ bash runtime/check.sh --air "$TURNIPMETAL" "$VULKAN" "$RESOURCES"
 
 * 两轮使用相同的原始模型、输入与应用，固定 `ELDEN_PROFILE_RATE=1`，不设置 `ELDEN_PROFILE_NATIVE`。对照组设置 `ELDEN_NATIVE_CONTROL=1`，候选组删除这个变量。时间戳会使 GPU 在网格边界等待，另测日常墙钟时应关闭采样。
 * `ELDEN_PROFILE_RESIDENCY=1` 仅在隔离 profile 中显式开启。两组算子对照保持相同值。仅接收至少 1 MiB、受跟踪、能核验并持有原 VM 对象的 no-copy 计算缓冲区。私有匿名页与可核对全部引用的普通文件视图分别检查。直接计算录制时取得引用，最后一个录制取消或完成后才请求解除 GPU 映射。地址暴露、间接使用、共享或别名不明的资源保持常驻。分配与回收对照另用 `ELDEN_PROFILE_ALLOC=1 ELDEN_PROFILE_ORIGINAL=1`，步骤和实测见[分配诊断](GPU_DIAGNOSIS.md#p01原图第二段-unet-分配诊断)和[文件视图复测](GPU_DIAGNOSIS.md#文件视图复测)。
+* `ELDEN_PROFILE_HEAP_TABLES=1` 仅供隔离计算 profile 在大型普通堆固定数据页前准备 SMMU 页表，默认关闭。使用 `allocation_run.sh MODEL_DIR NEW_RESULTS --heap-pair` 复测两次完整出图。开关、局限和实测见[解码堆页表扩容](GPU_DIAGNOSIS.md#p01-解码堆页表扩容)。
 * `ELDEN_PROFILE_TILED=1` 允许在采样时按矩阵指令、资源掩码、25 字布局和完整网格提出交错行距的同批 NT 或 TN 试算。该布局目前只在隔离试验中使用，无法证明任意融合代码的语义。没有把入口名、模型名或进程名作为替换条件。
 * `python3 -B runtime/gpu_coverage.py control.log candidate.log --details grids.csv >coverage.csv` 核对采样率、丢样、命令完成、编译元数据、替换数和调度签名。在同一签名内按出现顺序配对。入口名只用来离线分组。输出分别列出编译期证明、语义识别、试算和实际执行占原始耗时的比例。识别包括具有编译器证明的网格，以及绑定检查通过并且同一管线、尺寸、批次、方向与行距的候选已通过运行时数值验证的网格。后者按验证编号回溯统计。试算及等待验证时交付原输出的网格不计入命中。耗时包含资格检查时的额外 GPU 工作。详细表按对照耗时降序，保留未分类入口。见[原图实测](GPU_DIAGNOSIS.md#apple7-原图实测)。
 

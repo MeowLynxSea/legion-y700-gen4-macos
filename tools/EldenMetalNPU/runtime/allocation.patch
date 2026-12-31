@@ -261,15 +261,16 @@
 +++ b/backend/kernel.cc
 @@ -1,4 +1,5 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
-+#include "AllocationProfile.h"
++#include "HeapTables.h"
  #include "kernel.h"
  #include "../shader_abi.h"
 
-@@ -21,9 +22,33 @@
+@@ -21,9 +22,51 @@
  const GpuPage *page() { return reinterpret_cast<const GpuPage *>(facts.page); }
 
  kern_return_t call(GpuMethod method, const void *in, size_t inBytes, void *out, size_t outBytes) {
-+    auto *trace = elden::allocation::enabled() ? elden::allocation::Request::active : nullptr;
++    auto *trace = elden::allocation::Request::active;
++    elden::allocation::TableHint hint;
 +    const auto *bo = static_cast<const GpuBoCreate *>(in);
 +    const bool record = trace && method == GpuMethodBoCreate && inBytes == sizeof(GpuBoCreate) &&
 +                        outBytes == sizeof(GpuBoCreated) && out && bo && bo->source != GpuBoSurface &&
@@ -278,16 +279,30 @@
 +        trace->called = true;
 +        trace->boBytes = bo->bytes;
 +        trace->reply = {};
-+        // A stock kernel always gets its original call. Never retry an allocation.
-+        if (page()->reserved[0] == GpuAllocationProbeV1) {
-+            size_t size = sizeof trace->reply;
-+            const auto result = IOConnectCallMethod(connection, method, nullptr, 0, in, inBytes, nullptr, nullptr,
-+                                                    &trace->reply, &size);
-+            if (result || size != sizeof trace->reply) {
-+                trace->reply = {};
-+                trace->reply.status = result ? result : kIOReturnBadMessageID;
++        const bool prepare = elden::allocation::prepareHeap(*trace, *bo);
++        const bool extended = prepare && page()->reserved[1] == GpuHeapTablesV2;
++        if (prepare && !extended) {
++            if (int rc = hint.prepare(bo->bytes)) {
++                trace->reply.stage = GpuAllocationStage::TableClose;
++                trace->reply.status = rc;
++                hint.report(bo->bytes, out, rc);
++                return rc;
 +            }
++        }
++        if (extended || (elden::allocation::enabled() && page()->reserved[0] == GpuAllocationProbeV1)) {
++            GpuHeapTableReply reply{};
++            const size_t expected = extended ? sizeof reply : sizeof reply.allocation;
++            size_t size = expected;
++            const auto result = IOConnectCallMethod(connection, method, nullptr, 0, in, inBytes, nullptr, nullptr,
++                                                    &reply, &size);
++            if (result || size != expected) trace->reply.status = result ? result : kIOReturnBadMessageID;
++            else trace->reply = reply.allocation;
 +            if (!trace->reply.status) std::memcpy(out, &trace->reply.created, outBytes);
++            if (extended && elden::allocation::enabled())
++                std::fprintf(stderr, "GPUTABLES path=kernel bytes=%s missing_pages=%s rc=%u\n",
++                    elden::allocation::Number(bo->bytes).value, elden::allocation::Number(reply.missingPages).value,
++                    unsigned(trace->reply.status));
++            hint.report(bo->bytes, out, trace->reply.status);
 +            return trace->reply.status;
 +        }
 +    }
@@ -295,7 +310,10 @@
      kern_return_t result = IOConnectCallMethod(connection, method, nullptr, 0, in, inBytes, nullptr, nullptr, out, out ? &returned : nullptr);
 -    return result == KERN_SUCCESS && returned != outBytes ? kIOReturnBadMessageID : result;
 +    if (result == KERN_SUCCESS && returned != outBytes) result = kIOReturnBadMessageID;
-+    if (record) trace->reply.status = result;
++    if (record) {
++        trace->reply.status = result;
++        hint.report(bo->bytes, out, result);
++    }
 +    return result;
  }
 
