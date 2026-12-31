@@ -43,6 +43,15 @@ struct Test {
         memcpy(&stage,binary,sizeof stage);
         size_t end=sizeof stage;
         for (auto bytes:stage.codeBytes) end+=bytes;
+#ifdef ELDEN_GPU_PROFILE
+        ProfileInfo info;
+        assert(n>=end+sizeof info);
+        n-=sizeof info;
+        memcpy(&info,static_cast<const char *>(binary)+n,sizeof info);
+        assert(info.tag==ProfileInfo::signature && info.instructions && info.blocks);
+        assert(!indirect || (info.gates&1));
+        if (n!=end) assert(!info.gates);
+#endif
         Contract c;
         if (n!=end) {
             assert(n==end+sizeof c);
@@ -205,7 +214,7 @@ int main() {
                 "o[(g.z*d.rows+g.y)*d.cols+g.x]=REAL(v);");
             t.check(spatial,Op::Spatial);
             t.check([spatial stringByReplacingOccurrencesOfString:@"g.x+j-1" withString:@"g.x+j"],Op::None);
-            t.check([type stringByAppendingString:elden::gpu::kernels],Op::None,true,false,15);
+            t.check([type stringByAppendingString:elden::gpu::kernels],Op::None,true,false,21);
         }
         printf("AIR accepted=%u rejected=%u (including native kernels)\n",t.accepted,t.rejected);
     }

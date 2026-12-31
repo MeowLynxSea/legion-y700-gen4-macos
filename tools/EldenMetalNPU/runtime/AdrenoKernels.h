@@ -2,12 +2,12 @@
 #pragma once
 // One source for the stage executor and the numerical qualification probe.
 // Storage precision is specialized at library creation. All accumulators,
-// including the sixteen planes of the Winograd product, are float.
+// including the 16 or 36 planes of the Winograd product, are float.
 namespace elden::gpu {
 static NSString *const kernels=@R"metal(
 #include <metal_stdlib>
 using namespace metal;
-struct Shape { uint m,n,k,flags; float epsilon; uint first,count; };
+struct Shape { uint m,n,k,flags; float epsilon; uint first,count,pitch; };
 
 // One logical wave per group. With strided channels, eight neighbouring
 // positions share a wave and adjacent lanes read adjacent elements. The
@@ -76,6 +76,65 @@ kernel void foldRows(constant Shape &p [[buffer(0)]],device const REAL *a [[buff
     if (!lane) out[row]=REAL(p.flags==1 ? sum/float(p.k) : sum);
 }
 
+// Large non-contiguous reductions have very few independent rows. Split
+// the reduction axis into stripes, keeping adjacent columns in adjacent
+// lanes. Each lane reads its 16 values once and emits FP32 statistics.
+kernel void columnPartials(constant Shape &p [[buffer(0)]],device const REAL *x [[buffer(1)]],
+                           device float2 *stats [[buffer(2)]],uint3 id [[thread_position_in_grid]]) {
+    if (id.x>=p.n) return;
+    x+=(id.z*p.k+id.y*16)*p.n+id.x;
+    float v[16];
+    float center=p.first ? -INFINITY : 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint j=0;j<16;j++) {
+        v[j]=float(x[j*p.n]);
+        center=p.first ? max(center,v[j]) : center+v[j];
+    }
+    if (!p.first) center*=1.0f/16;
+    float sum=0;
+    #pragma clang loop unroll(full)
+    for (uint j=0;j<16;j++) {
+        float d=v[j]-center;
+        sum+=p.first ? exp(d) : d*d;
+    }
+    stats[(id.z*p.count+id.y)*p.n+id.x]=float2(center,sum);
+}
+kernel void columnMerge(constant Shape &p [[buffer(0)]],device const float2 *stats [[buffer(1)]],
+                        device float2 *rows [[buffer(2)]],uint2 id [[thread_position_in_grid]]) {
+    if (id.x>=p.n) return;
+    stats+=id.y*p.count*p.n+id.x;
+    float center=p.first ? -INFINITY : 0.0f;
+    for (uint j=0;j<p.count;j++) {
+        float v=stats[j*p.n].x;
+        center=p.first ? max(center,v) : center+v;
+    }
+    if (!p.first) center/=float(p.count);
+    float sum=0;
+    for (uint j=0;j<p.count;j++) {
+        float2 v=stats[j*p.n];
+        float d=v.x-center;
+        sum+=p.first ? v.y*exp(d) : v.y+16*d*d;
+    }
+    rows[id.y*p.n+id.x]=float2(center,p.first ? 1.0f/sum : rsqrt(sum/float(p.k)+p.epsilon));
+}
+kernel void columnApply(constant Shape &p [[buffer(0)]],device const REAL *x [[buffer(1)]],
+                        device const float2 *rows [[buffer(2)]],device REAL *y [[buffer(3)]],
+                        device const REAL *scale [[buffer(4)]],device const REAL *bias [[buffer(5)]],
+                        uint3 id [[thread_position_in_grid]]) {
+    if (id.x>=p.n) return;
+    float2 v=rows[id.z*p.n+id.x];
+    uint base=(id.z*p.k+id.y*4)*p.n+id.x;
+    #pragma clang loop unroll(full)
+    for (uint j=0;j<4;j++) {
+        uint i=base+j*p.n;
+        float d=float(x[i])-v.x;
+        float value=(p.first ? exp(d) : d)*v.y;
+        if (p.flags&1) value*=float(scale[id.y*4+j]);
+        if (p.flags&2) value+=float(bias[id.y*4+j]);
+        y[i]=REAL(value);
+    }
+}
+
 // For a very long contiguous row, one wave would serialize the entire
 // image. Split the row, merge only float2 statistics, then fan out again.
 // Each partial is (mean, centered squared sum) or (max, shifted exp sum).
@@ -138,16 +197,24 @@ inline void multiply(constant Shape &p,device const REAL *a,device const REAL *b
     constexpr uint step=tile/4,pack=128/tile;
     typedef vec<REAL,pack> Load;
     uint r=block.y*tile,c=block.x*tile,row=t/step,col=(t%step)*4;
-    a+=block.z*p.k*p.m; b+=block.z*p.k*p.n; out+=block.z*p.m*p.n;
+    const bool tn=full && p.flags==2;
+    a+=block.z*p.pitch*(tn ? p.k : p.m);
+    b+=block.z*(tn ? p.k : p.pitch)*p.n;
+    out+=block.z*p.m*p.n;
     float4 s0=0,s1=0,s2=0,s3=0;
     for (uint base=0;base<p.k;base+=8) {
         if (base) threadgroup_barrier(mem_flags::mem_threadgroup);
         if (full) {
             // Exactly one contiguous vector per thread per operand.
             uint i=t*pack,line=i/8,d=base+i%8;
-            *((threadgroup Load *)(left+i))=*((device const Load *)(a+(r+line)*p.k+d));
-            if (p.flags) {
-                Load bv=*((device const Load *)(b+(c+line)*p.k+d));
+            if (tn) {
+                Load av=*((device const Load *)(a+(base+i/tile)*p.pitch+r+i%tile));
+                for (uint j=0;j<pack;j++) left[((i%tile)+j)*8+i/tile]=av[j];
+            } else {
+                *((threadgroup Load *)(left+i))=*((device const Load *)(a+(r+line)*p.pitch+d));
+            }
+            if (p.flags==1) {
+                Load bv=*((device const Load *)(b+(c+line)*p.pitch+d));
                 for (uint j=0;j<pack;j++) right[((i%8)+j)*tile+line]=bv[j];
             } else {
                 *((threadgroup Load *)(right+i))=*((device const Load *)(b+(base+i/tile)*p.n+c+i%tile));
@@ -156,9 +223,9 @@ inline void multiply(constant Shape &p,device const REAL *a,device const REAL *b
             #pragma clang loop unroll(disable)
             for (uint j=0;j<pack;j++) {
                 uint i=t+step*step*j, line=i/8, d=base+i%8;
-                left[i]=(r+line<p.m && d<p.k) ? a[(r+line)*p.k+d] : REAL(0);
+                left[i]=(r+line<p.m && d<p.k) ? a[(r+line)*p.pitch+d] : REAL(0);
                 if (p.flags) {
-                    right[(i%8)*tile+line]=(c+line<p.n && d<p.k) ? b[(c+line)*p.k+d] : REAL(0);
+                    right[(i%8)*tile+line]=(c+line<p.n && d<p.k) ? b[(c+line)*p.pitch+d] : REAL(0);
                 } else {
                     uint k=base+i/tile,n=c+i%tile;
                     right[i]=(n<p.n && k<p.k) ? b[k*p.n+n] : REAL(0);
@@ -285,6 +352,93 @@ kernel void inverse(constant Shape &p [[buffer(0)]],device const float *z [[buff
         float2 v=resultTile(float4(rows[0][j],rows[1][j],rows[2][j],rows[3][j]))+b;
         out[pos.y*p.n+pos.x+j]=REAL(v.x);
         if (pos.y+1<p.flags) out[(pos.y+1)*p.n+pos.x+j]=REAL(v.y);
+    }
+}
+
+// F(4x4,3x3), Lavin & Gray, CVPR 2016. All intermediate
+// transforms and all 36 products use FP32. Only complete output tiles.
+struct Six {float a,b,c,d,e,f;};
+inline Six filter4(float a,float b,float c) {
+    float u=a+c,v=a+4*c;
+    return {a*.25f,-(u+b)/6,(b-u)/6,(v+2*b)/24,(v-2*b)/24,c};
+}
+inline Six input4(float a,float b,float c,float d,float e,float f) {
+    float u=e-4*c,v=d-4*b,w=e-c,t=2*(d-b);
+    return {4*a-5*c+e,u+v,u-v,w+t,w-t,4*b-5*d+f};
+}
+inline float4 result4(float a,float b,float c,float d,float e,float f) {
+    float u=b+c,v=b-c,w=d+e,t=d-e;
+    return float4(a+u+w,v+2*t,u+4*w,v+8*t+f);
+}
+inline void writeSix(device float *v,uint pitch,Six s) {
+    v[0]=s.a; v[pitch]=s.b; v[2*pitch]=s.c;
+    v[3*pitch]=s.d; v[4*pitch]=s.e; v[5*pitch]=s.f;
+}
+kernel void filters4(constant Shape &p [[buffer(0)]],device const REAL *w [[buffer(1)]],
+                     device float *u [[buffer(2)]],uint i [[thread_position_in_grid]]) {
+    uint pitch=p.m*p.k;
+    if (i>=pitch) return;
+    w+=9*i;
+    Six a=filter4(w[0],w[1],w[2]),b=filter4(w[3],w[4],w[5]),c=filter4(w[6],w[7],w[8]);
+    u+=i;
+    writeSix(u,6*pitch,filter4(a.a,b.a,c.a));
+    writeSix(u+pitch,6*pitch,filter4(a.b,b.b,c.b));
+    writeSix(u+2*pitch,6*pitch,filter4(a.c,b.c,c.c));
+    writeSix(u+3*pitch,6*pitch,filter4(a.d,b.d,c.d));
+    writeSix(u+4*pitch,6*pitch,filter4(a.e,b.e,c.e));
+    writeSix(u+5*pitch,6*pitch,filter4(a.f,b.f,c.f));
+}
+inline uint3 tile4(constant Shape &p,uint i) {
+    uint tw=p.n/4,th=p.flags/4;
+    return uint3(4*(i%tw),4*((i/tw)%th),i/(tw*th));
+}
+kernel void transform4(constant Shape &p [[buffer(0)]],device const REAL *x [[buffer(1)]],
+                       device float *v [[buffer(2)]],uint2 id [[thread_position_in_grid]]) {
+    if (id.x>=p.count) return;
+    uint3 pos=tile4(p,p.first+id.x);
+    x+=(pos.z*p.k+id.y)*p.n*p.flags;
+    Six s[6];
+    #pragma clang loop unroll(full)
+    for (uint i=0;i<6;i++) {
+        uint r=pos.y+i-1;
+        float a=0,f=0;
+        float4 mid=0;
+        if (r<p.flags) {
+            device const REAL *row=x+r*p.n+pos.x;
+            if (pos.x) a=float(row[-1]);
+            mid=float4(row[0],row[1],row[2],row[3]);
+            if (pos.x+4<p.n) f=float(row[4]);
+        }
+        s[i]=input4(a,mid.x,mid.y,mid.z,mid.w,f);
+    }
+    uint pitch=p.k*p.count;
+    v+=id.y*p.count+id.x;
+    #define COLUMN(J,F) writeSix(v+J*pitch,6*pitch,input4(s[0].F,s[1].F,s[2].F,s[3].F,s[4].F,s[5].F))
+    COLUMN(0,a); COLUMN(1,b); COLUMN(2,c); COLUMN(3,d); COLUMN(4,e); COLUMN(5,f);
+    #undef COLUMN
+}
+kernel void inverse4(constant Shape &p [[buffer(0)]],device const float *z [[buffer(1)]],
+                     device const REAL *bias [[buffer(2)]],device REAL *out [[buffer(3)]],
+                     uint2 id [[thread_position_in_grid]]) {
+    if (id.x>=p.count) return;
+    uint3 pos=tile4(p,p.first+id.x);
+    out+=((pos.z*p.m+id.y)*p.flags+pos.y)*p.n+pos.x;
+    uint pitch=p.m*p.count;
+    z+=id.y*p.count+id.x;
+    float4 rows[6];
+    #pragma clang loop unroll(full)
+    for (uint y=0;y<6;y++) {
+        device const float *r=z+6*y*pitch;
+        rows[y]=result4(r[0],r[pitch],r[2*pitch],r[3*pitch],r[4*pitch],r[5*pitch]);
+    }
+    float4 u=rows[1]+rows[2],v=rows[1]-rows[2],w=rows[3]+rows[4],t=rows[3]-rows[4];
+    float b=bias[id.y];
+    float4 top=rows[0]+u+w+b,upper=v+2*t+b,lower=u+4*w+b,bottom=v+8*t+rows[5]+b;
+    // Application views are only guaranteed scalar alignment.
+    #pragma clang loop unroll(full)
+    for (uint j=0;j<4;j++) {
+        out[j]=REAL(top[j]); out[p.n+j]=REAL(upper[j]);
+        out[2*p.n+j]=REAL(lower[j]); out[3*p.n+j]=REAL(bottom[j]);
     }
 }
 )metal";

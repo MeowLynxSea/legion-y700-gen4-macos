@@ -25,8 +25,8 @@ inline unsigned sampleRate() {
 
 struct GPUProfile {
     struct Sample {
-        uint64_t pipeline;
-        uint32_t groups[3],threads[3],bytes,m,n,k;
+        uint64_t pipeline,qualification;
+        uint32_t groups[3],threads[3],bytes,m,n,k,route;
         const void *stamp;
     };
     std::vector<Sample> samples;
@@ -44,7 +44,7 @@ struct GPUProfile {
     }
     template<class Pipeline>
     uint64_t before(Upkeep &memory,VkCommandBuffer cb,Pipeline *p,const adreno::Dispatch &job,
-                    const uint32_t *shape) {
+                    const uint32_t *shape,unsigned route=0,uint64_t qualification=0) {
         const unsigned rate=sampleRate();
         if (!rate) return 0;
         ++seen;
@@ -66,14 +66,21 @@ struct GPUProfile {
                     char c=s[i];
                     entry[i]=(c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') ? c : '_';
                 }
-                std::fprintf(stderr,"GPUKERNEL %llu entry=%s logical=%u static_tg=%u\n",
-                             id,*entry ? entry : "unknown",unsigned(p.threadExecutionWidth),p->_threadgroupBytes);
+                const auto &a=p->_airInfo;
+                const auto &u=p->_kernel.arguments;
+                std::fprintf(stderr,"GPUKERNEL %llu entry=%s logical=%u static_tg=%u op=%u air=%u gates=%u "
+                             "inst=%u blocks=%u inputs=%u mma=%u collective=%u vector=%u barrier=%u "
+                             "buffers=%u writes=%u textures=%u tgb=%u\n",
+                             id,*entry ? entry : "unknown",unsigned(p.threadExecutionWidth),p->_threadgroupBytes,
+                             unsigned(p->_nativeContract.op),unsigned(p->_hasAirInfo),a.gates,a.instructions,
+                             a.blocks,a.inputs,a.matrices,a.collectives,a.vectors,a.barriers,unsigned(u.buffers),
+                             unsigned(u.writtenBuffers),unsigned(!!(u.textures[0] || u.textures[1])),unsigned(u.threadgroupBuffers));
             }
         }
         auto clocks=memory.allocate(16);
         std::memset(clocks.contents,0,16); // pooled blocks can still hold older timestamps
         auto &r=samples.emplace_back();
-        r.pipeline=id;r.stamp=clocks.contents;r.bytes=job.threadgroupBytes;
+        r.qualification=qualification;r.route=route;r.pipeline=id;r.stamp=clocks.contents;r.bytes=job.threadgroupBytes;
         for (int j=0;j<3;++j) {
             const auto size=job.threadsPerThreadgroup[j],n=job.threadsPerGrid[j];
             r.threads[j]=size;
@@ -94,8 +101,8 @@ struct GPUProfile {
                 if (ok) std::memcpy(ticks,r.stamp,sizeof ticks);
                 const auto &g=r.groups,&t=r.threads;
                 auto ns=ticks[0] && ticks[1]!=UINT64_MAX && ticks[1]>ticks[0] ? adreno::nanoseconds(ticks[1]-ticks[0]) : 0;
-                std::fprintf(stderr,"GPUJOB %llu %llu groups=%u,%u,%u threads=%u,%u,%u tg=%u mnk=%u,%u,%u ns=%llu\n",
-                    rec,r.pipeline,g[0],g[1],g[2],t[0],t[1],t[2],r.bytes,r.m,r.n,r.k,ns);
+                std::fprintf(stderr,"GPUJOB %llu %llu groups=%u,%u,%u threads=%u,%u,%u tg=%u mnk=%u,%u,%u route=%u qual=%llu ns=%llu\n",
+                    rec,r.pipeline,g[0],g[1],g[2],t[0],t[1],t[2],r.bytes,r.m,r.n,r.k,r.route,r.qualification,ns);
             }
             std::fprintf(stderr,"GPUCB %llu seen=%u sampled=%zu skipped=%u redirected=%u ok=%u\n",
                          rec,seen,samples.size(),skipped,redirected,unsigned(ok));

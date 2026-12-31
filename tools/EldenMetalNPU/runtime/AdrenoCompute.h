@@ -12,7 +12,7 @@ using Pipeline=id<MTLComputePipelineState>;
 struct Shape {
     uint32_t m,n,k,flags;
     float epsilon=0;
-    uint32_t first=0,count=0;
+    uint32_t first=0,count=0,pitch=0;
 };
 
 // One device, two storage types. Never compile in the command submission
@@ -62,11 +62,12 @@ struct Operations {
                 std::initializer_list<Buffer> args) {
         return static_cast<Backend *>(this)->encode(name,fp16,p,grid,threads,args);
     }
-    bool run(native::Op op,bool fp16,const native::Plan &d,Buffer a,Buffer b,Buffer c,Buffer y) {
+    bool run(native::Op op,bool fp16,const native::Plan &d,Buffer a,Buffer b,Buffer c,Buffer y,
+             native::Tile tile=native::Tile::Automatic) {
         using native::Op;
         if (op==Op::Spatial) return winograd(fp16,{d.z,d.x,d.k,d.y},1,a,b,c,y);
         if (op==Op::NN || op==Op::NT) {
-            return product(fp16,{d.y,d.x,d.k,unsigned(op==Op::NT),0,d.bias},a,b,y,d.z,c);
+            return product(fp16,{d.y,d.x,d.k,d.transposeLeft ? 2u : unsigned(op==Op::NT),0,d.bias,0,d.pitch},a,b,y,d.z,c,tile);
         }
         if (op==Op::Layer || op==Op::Softmax || op==Op::RMS) {
             unsigned flags=(b ? 1u : 0u) | (c ? 2u : 0u) | (op==Op::RMS ? 4u : 0u);
@@ -80,16 +81,32 @@ struct Operations {
         unsigned flags=unsigned(op)-unsigned(Op::Sum);
         return encode(@"foldRows",fp16,{d.x,1,d.k,flags},MTLSizeMake(d.x,1,1),32,{a,b ? b : a,y});
     }
-    bool product(bool fp16,Shape p,Buffer a,Buffer b,Buffer y,unsigned batches=1,Buffer bias={}) {
+    bool product(bool fp16,Shape p,Buffer a,Buffer b,Buffer y,unsigned batches=1,Buffer bias={},
+                 native::Tile tile=native::Tile::Automatic) {
         if (!p.m || !p.n || !p.k || !a || !b || !y || y==a || y==b || !batches) return false;
         size_t unit=fp16 ? 2 : 4;
         if (p.first && (!bias || bias==y || p.first>2 || bias.length/unit<(p.first==1 ? p.m : p.n))) return false;
         if (a.length/unit/batches/p.m<p.k || b.length/unit/batches/p.k<p.n ||
             y.length/unit/batches/p.m<p.n) return false;
         bool aligned=!(p.m%32 || p.n%32 || p.k%8);
-        if (aligned && !(p.m%64 || p.n%64) &&
+        if (p.flags>2 || (p.flags==2 && (!aligned || !p.pitch))) return false;
+        if (p.pitch) {
+            const bool tn=p.flags==2;
+            unsigned cols=tn ? p.m : p.k;
+            if (!p.flags || p.pitch<cols || p.pitch%4) return false;
+            auto fits=[&](size_t bytes,uint32_t rows) {
+                return uint64_t(rows)*batches-1 <= (std::min<uint64_t>(UINT32_MAX,bytes/unit)-cols)/p.pitch;
+            };
+            if (!fits(a.length,tn ? p.k : p.m) ||
+                (tn ? uint64_t(p.n)*batches>UINT32_MAX/p.k : !fits(b.length,p.n))) return false;
+        } else p.pitch=p.k;
+        // A cached choice may only run the kernel whose output was checked.
+        const bool wide=aligned && !(p.m%64 || p.n%64);
+        if (tile==native::Tile::Block32 && !aligned) return false;
+        if (tile!=native::Tile::Block32 && wide &&
             encode(p.first ? @"wideProjection" : @"wideProduct",fp16,p,
                    MTLSizeMake(p.n/64,p.m/64,batches),256,{a,b,y,bias ? bias : a})) return true;
+        if (tile==native::Tile::Block64) return false;
         NSString *name=aligned ? (p.first ? @"alignedProjection" : @"alignedProduct") :
                                  (p.first ? @"projection" : @"product");
         return encode(name,fp16,p,
@@ -100,6 +117,24 @@ struct Operations {
         size_t unit=fp16 ? 2 : 4;
         if (x.length/unit/p.m/p.n<p.k || y.length/unit/p.m/p.n<p.k ||
             ((p.flags&1) && g.length/unit<p.k) || ((p.flags&2) && b.length/unit<p.k)) return false;
+        // Extra passes pay off on large, strided FP16 reductions. Each
+        // 16-element stripe emits one float2, at most 16 MiB in total.
+        const uint64_t elements=uint64_t(p.m)*p.n*p.k;
+        // Short LayerNorm without affine terms is cheaper in one pass.
+        const bool striped=soft ? !p.flags : p.flags<4 && (p.flags || p.k>=1024);
+        if (fp16 && striped && p.n>=256 && p.k>=256 && p.k<=4096 && !(p.k%16) &&
+            elements>=(1u<<20) && elements<=(1u<<25)) {
+            p.first=soft;
+            p.count=p.k/16;
+            auto stats=allocate(8ull*p.m*p.n*p.count,MTLResourceStorageModePrivate);
+            auto rows=stats ? allocate(8ull*p.m*p.n,MTLResourceStorageModePrivate) : Buffer{};
+            if (stats && rows) {
+                auto cols=roundUp(p.n,64);
+                return encode(@"columnPartials",fp16,p,MTLSizeMake(cols,p.count,p.m),64,{x,stats}) &&
+                       encode(@"columnMerge",fp16,p,MTLSizeMake(cols,p.m,1),64,{stats,rows}) &&
+                       encode(@"columnApply",fp16,p,MTLSizeMake(cols,p.k/4,p.m),64,{x,rows,y,g ? g : x,b ? b : x});
+            }
+        }
         if (p.k>4096 && p.n==1 && !p.flags) {
             p.first=512;
             p.count=uint32_t(roundUp(p.k,p.first));
@@ -124,22 +159,30 @@ struct Operations {
         if (x.length/unit/batch/p.n/p.flags<p.k || y.length/unit/batch/p.n/p.flags<p.m ||
             w.length/unit/9/p.k<p.m || b.length/unit<p.m) return false;
         const size_t planes=size_t(p.m)*p.k;
-        const size_t tiles=roundUp(p.n,2)*roundUp(p.flags,2)*batch;
+        // A 4x4 output tile uses 36 FP32 planes instead of four sets
+        // of 16. Keep the old path for tails and large filter banks.
+        const uint64_t pixels=uint64_t(p.n)*p.flags*batch;
+        const bool large=fp16 && !(p.n%4 || p.flags%4 || p.m%32 || p.k%8) &&
+                         p.m>=64 && p.k>=64 && pixels>=4096 && !(pixels%512) &&
+                         planes<=(128u<<20)/(36*4);
+        const unsigned side=large ? 4 : 2, layers=large ? 36 : 16, bytes=layers*4;
+        const size_t tiles=roundUp(p.n,side)*roundUp(p.flags,side)*batch;
         if (!planes || planes>(128u<<20)/64 || !tiles || tiles>UINT32_MAX) return false;
-        const size_t limit=std::min<size_t>(8192,workspace/(64*(p.m+p.k)));
+        const size_t limit=std::min<size_t>(8192,workspace/(bytes*(p.m+p.k)));
         const size_t band=std::min(tiles,limit>=64 ? limit/64*64 : limit);
         if (!band || roundUp(tiles,band)>512) return false;
-        auto u=allocate(64*planes,MTLResourceStorageModePrivate);
-        auto v=allocate(64*band*p.k,MTLResourceStorageModePrivate);
-        auto z=allocate(64*band*p.m,MTLResourceStorageModePrivate);
-        if (!u || !v || !z || !encode(@"filters",fp16,p,MTLSizeMake(roundUp(planes,64),1,1),64,{w,u})) return false;
+        auto u=allocate(bytes*planes,MTLResourceStorageModePrivate);
+        auto v=allocate(bytes*band*p.k,MTLResourceStorageModePrivate);
+        auto z=allocate(bytes*band*p.m,MTLResourceStorageModePrivate);
+        if (!u || !v || !z || !encode(large ? @"filters4" : @"filters",fp16,p,
+                                      MTLSizeMake(roundUp(planes,64),1,1),64,{w,u})) return false;
         for (size_t pos=0;pos<tiles;pos+=band) {
             p.first=uint32_t(pos);
             p.count=uint32_t(std::min(tiles-pos,band));
             const auto groups=roundUp(p.count,64);
-            if (!encode(@"transform",fp16,p,MTLSizeMake(groups,p.k,1),64,{x,v}) ||
-                !product(false,{p.m,p.count,p.k,0},u,v,z,16) ||
-                !encode(@"inverse",fp16,p,MTLSizeMake(groups,p.m,1),64,{z,b,y})) return false;
+            if (!encode(large ? @"transform4" : @"transform",fp16,p,MTLSizeMake(groups,p.k,1),64,{x,v}) ||
+                !product(false,{p.m,p.count,p.k,0},u,v,z,layers) ||
+                !encode(large ? @"inverse4" : @"inverse",fp16,p,MTLSizeMake(groups,p.m,1),64,{z,b,y})) return false;
         }
         return true;
     }

@@ -12,7 +12,7 @@
 
  NS_ASSUME_NONNULL_BEGIN
 
-@@ -89,6 +92,19 @@
+@@ -89,6 +92,21 @@
      uint64_t _origin;
      VkPipeline _pipeline;
      StageInterface _kernel;
@@ -24,6 +24,8 @@
 +    elden::compute::VectorDecision _vectorDecision;
 +#ifdef ELDEN_GPU_PROFILE
 +    std::atomic<uint64_t> _profileID;
++    elden::native::ProfileInfo _airInfo;
++    bool _hasAirInfo;
 +#endif
 +#endif
 +    elden::compute::PlaneCosts _planeCosts[4];
@@ -341,7 +343,7 @@
      if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
      if (_arguments.changed()) _coded = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
      const uint32_t *size = asked.threadsPerThreadgroup;
-@@ -118,7 +141,289 @@
+@@ -118,7 +141,309 @@
          push(shader::recordAddressOffset(shader::Stage::Compute), written);
          _arguments.written();
      }
@@ -380,11 +382,31 @@
 +#else
 +    const bool vectors=profile!=Mode::Default;
 +#endif
++#ifdef ELDEN_GPU_PROFILE
++    static const bool original=std::getenv("ELDEN_NATIVE_CONTROL")!=nullptr;
++    static const bool trial=std::getenv("ELDEN_PROFILE_TILED")!=nullptr;
++    // The original computes the first output. Qualify a GPU alternative
++    // only in the isolated instrumented driver, never in the system driver.
++    uint64_t qualification=0;
++    const bool arrayShape=sampleRate() && _bound->_hasAirInfo && _bound->_airInfo.matrices &&
++        _bound->_nativeContract.op==elden::native::Op::None &&
++        used.buffers==((1u<<29)|(1u<<28)|(1u<<26)|(1u<<23)|(1u<<2)) &&
++        used.writtenBuffers==(1u<<2) && _arguments->shapeAddress &&
++        _arguments->shapeAddress==_arguments->buffer(26).address() &&
++        !_arguments->buffer(26).memory && _arguments->buffer(26).bytes()==sizeof _arguments->shape &&
++        !_arguments->buffer(23).memory && _arguments->buffer(23).bytes()==368;
++    if (arrayShape && trial && !original && vectors && eligible && _serial && &*_arguments==&arguments &&
++        elden::native::dispatch(_recording,_bound,arguments,nativeConstants,dispatch,&qualification)) {
++        ++_recording.gpuProfile.redirected;
++        _bound=nil;
++        _arguments.rewrite();
++        return;
++    }
++#endif
 +    const auto nativeOp=_bound->_nativeContract.op;
 +    if (nativeOp!=elden::native::Op::None && nativeOp<=elden::native::Op::Spatial) {
 +        bool enabled=vectors;
 +#ifdef ELDEN_GPU_PROFILE
-+        static const bool original=std::getenv("ELDEN_NATIVE_CONTROL")!=nullptr;
 +        enabled=enabled && !original;
 +        if (sampleRate()) ++_recording.gpuProfile.nativeSeen[unsigned(nativeOp)];
 +#endif
@@ -622,7 +644,7 @@
 +#endif
 +#ifdef ELDEN_GPU_PROFILE
 +    uint64_t clockEnd=_recording.gpuProfile.before(_recording.upkeep,commands,_bound,dispatch,
-+                                                   nd ? _arguments->shape : nullptr);
++                                                   (nd || arrayShape) ? _arguments->shape : nullptr,0,qualification);
 +#endif
      adreno::dispatch(commands, dispatch);
 +#ifdef ELDEN_GPU_PROFILE
@@ -895,14 +917,24 @@
      _noMemory = [AdrenoMemory noneYetOn:self];
 --- a/driver/Pipeline.mm
 +++ b/driver/Pipeline.mm
-@@ -653,6 +653,15 @@
+@@ -653,6 +653,25 @@
          return nil;
      }
      _kernel = _stage.interface();
 +#if defined(ELDEN_SIMDGROUP_TRIAL) || defined(ELDEN_NPU_RELEASE)
 +    size_t end = sizeof compiled;
 +    for (uint32_t bytes : compiled.codeBytes) end += bytes;
-+    if (end + sizeof _nativeContract == kernel->_output.length) {
++    size_t outputBytes = kernel->_output.length;
++#ifdef ELDEN_GPU_PROFILE
++    if (outputBytes == end + sizeof _airInfo || outputBytes == end + sizeof _nativeContract + sizeof _airInfo) {
++        [kernel->_output getBytes:&_airInfo range:NSMakeRange(outputBytes - sizeof _airInfo, sizeof _airInfo)];
++        if (_airInfo.tag == elden::native::ProfileInfo::signature) {
++            _hasAirInfo = true;
++            outputBytes -= sizeof _airInfo;
++        }
++    }
++#endif
++    if (end + sizeof _nativeContract == outputBytes) {
 +        elden::native::Contract proof;
 +        [kernel->_output getBytes:&proof range:NSMakeRange(end, sizeof proof)];
 +        if (proof.tag == elden::native::signature) _nativeContract = proof;

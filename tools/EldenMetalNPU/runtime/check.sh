@@ -35,9 +35,11 @@ fi
 
 # Optional host AIR end-to-end test. Pass the matching pinned source,
 # Vulkan headers and the directory with the freshly built arm64e plug-in.
-if [[ "${1:-}" == --air ]]; then
+if [[ "${1:-}" == --air || "${1:-}" == --air-profile ]]; then
+    flags=(-arch arm64e)
+    if [[ "$1" == --air-profile ]]; then flags+=(-DELDEN_GPU_PROFILE=1); fi
     resources=$(cd "$4" && pwd)
-    xcrun clang++ -arch arm64e -mmacosx-version-min=26.0 -std=c++20 -fobjc-arc -Wall -Wextra -Werror \
+    xcrun clang++ "${flags[@]}" -mmacosx-version-min=26.0 -std=c++20 -fobjc-arc -Wall -Wextra -Werror \
         -I"$2" -I"$3" -L"$resources" -Wl,-rpath,"$resources" -lAdrenoCompiler test_native_air.mm \
         -framework Metal -framework Foundation -o "$tmp/air"
     codesign -fs - "$tmp/air"

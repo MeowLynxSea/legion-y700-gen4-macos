@@ -43,7 +43,12 @@ def stage(root, out, isolated=True, reference=False, trial=False, profile_gpu=Fa
         shutil.copytree(root / name, metal / name)
     for name in HEADERS:
         shutil.copyfile(root / name, metal / name)
-    for name in (["sdk.patch"] if not trial else ["sdk.patch", "v1.patch"]):
+    patches = ["sdk.patch"]
+    if trial:
+        patches.append("v1.patch")
+    if profile_gpu:
+        patches.append("residency.patch")
+    for name in patches:
         subprocess.run(["git", "apply", "--no-index", "--whitespace=error", HERE / name],
                        cwd=metal, check=True, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(out)})
     if trial:

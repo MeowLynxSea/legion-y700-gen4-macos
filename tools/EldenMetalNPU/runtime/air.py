@@ -49,9 +49,11 @@ def toolchain(backend, llvm):
     return flags, libraries
 
 
-def install(root, work, backend, llvm, resources):
+def install(root, work, backend, llvm, resources, *, profile_gpu=False):
     flags, libraries = toolchain(backend, llvm)
     stage(root, work)
+    if profile_gpu:
+        flags.append("-DELDEN_GPU_PROFILE=1")
     sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
     flags.extend(["-target", "arm64e-apple-macos26.0", "-isysroot", sdk, "-fstack-protector-strong",
                   "-std=c++20", "-O2", "-fno-rtti", "-fvisibility=hidden", "-Wall",

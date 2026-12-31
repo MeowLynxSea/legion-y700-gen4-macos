@@ -24,12 +24,66 @@ struct Contract {
 };
 static_assert(sizeof(Contract)==80 && std::is_trivially_copyable_v<Contract>);
 
+#ifdef ELDEN_GPU_PROFILE
+// Extra suffix for matched diagnostic builds only. Never a dispatch proof.
+struct ProfileInfo {
+    static constexpr uint32_t signature=0x31465045;
+    uint32_t tag=signature;
+    uint32_t gates=0, instructions=0, blocks=0, inputs=0;
+    uint32_t matrices=0, collectives=0, vectors=0, barriers=0;
+};
+#endif
+
 struct Plan {
     uint32_t x=0,y=0,z=0,k=0,bias=0;
     float epsilon=0;
     uint64_t elements[4]={};
     bool strided=false;
+    uint32_t pitch=0; // Interleaved input row stride in elements, zero for dense.
+    bool transposeLeft=false;
 };
+
+enum class Tile { Automatic, Block32, Block64 };
+
+// A complete probe owns two snapshots, plus an optional third for the
+// smaller tile. Limit both the total output across batches and trial work.
+inline bool matrixTrial(Op op,unsigned unit,const Plan &p) {
+    if ((op!=Op::NN && op!=Op::NT) || unit!=2 || p.bias || !p.z || !p.x || !p.y || !p.k ||
+        p.x%64 || p.y%64 || p.k%8) return false;
+    uint64_t plane=uint64_t(p.x)*p.y;
+    return plane<=(1u<<25)/p.z && plane*p.z<=(1ull<<32)/p.k;
+}
+inline bool compareTiles(Op op,unsigned unit,const Plan &p) {
+    return matrixTrial(op,unit,p) && uint64_t(p.x)*p.y*p.z<=(1u<<22);
+}
+
+// Hypothesis for a diagnostic probe only. All dimensions, offsets, scaling,
+// batch strides and the complete grid must agree. A descriptor cannot prove
+// shader semantics. Do not turn this into a compiler contract.
+inline bool interleavedProduct(const uint32_t (&d)[25],unsigned gx,unsigned gy,unsigned z,Plan &p) {
+    const unsigned m=d[0],n=d[1],k=d[2],row=d[5];
+    Plan q{m,n,z,k};
+    if (z<2 || !matrixTrial(Op::NT,2,q) || gx!=m/64 || (gy!=n/64 && gy!=n/32) || row%8) return false;
+    // NT gathers one head from both operands. TN gathers a head only
+    // from the left operand, and consumes the complete dense right plane.
+    const bool tn=d[4]!=row;
+    const unsigned cols=tn ? n : k,rows=tn ? k : n;
+    const unsigned rhs=tn ? 2*m : row;
+    if (row/2<cols || row/2%cols || uint64_t(rhs)*(tn ? k : m)>UINT32_MAX ||
+        uint64_t(row)*rows>UINT32_MAX) return false;
+    const unsigned plane=2*m*n;
+    const uint32_t expected[]={m,n,k,1,rhs,row,2*m,2*m,0,0,plane,plane,
+        0x3f800000,0,z,rhs*(tn ? k : m),row*rows,plane,plane,1,1,0,0,1,k};
+    if (memcmp(d,expected,sizeof d)) return false;
+    q.transposeLeft=tn;
+    q.pitch=row/2;
+    q.elements[0]=(uint64_t(rows)*z-1)*q.pitch+cols;
+    q.elements[1]=tn ? uint64_t(z)*m*k : (uint64_t(m)*z-1)*q.pitch+k;
+    if (q.elements[0]>UINT32_MAX || q.elements[1]>UINT32_MAX) return false;
+    q.elements[3]=uint64_t(m)*n*z;
+    p=q;
+    return true;
+}
 
 // Only encoder-owned immutable setBytes values may drive dispatch geometry.
 // Guarded dimensions can cover a partial last workgroup, never a partial tensor.
@@ -150,5 +204,22 @@ inline bool qualifies(const void *reference,const void *candidate,unsigned unit,
     memcpy(t,timestamps,sizeof t);
     return t[0] && t[0]<t[1] && t[1]<=t[2] && t[2]<t[3] && t[3]!=UINT64_MAX &&
            double(t[3]-t[2])<.9*double(t[1]-t[0]) && agrees(reference,candidate,unit,count);
+}
+// The second pair of candidate timestamps is present only with a second
+// snapshot. Validate the faster candidate first to avoid a redundant CPU scan.
+// Return 0 for the original, 1 for the primary and 2 for the alternate.
+inline unsigned selectCandidate(const void *reference,const void *first,const void *second,
+                                unsigned unit,size_t count,const void *timestamps) {
+    if (!second) return qualifies(reference,first,unit,count,timestamps) ? 1 : 0;
+    if (!timestamps) return 0;
+    uint64_t t[6];
+    memcpy(t,timestamps,sizeof t);
+    if (!t[0] || t[0]>=t[1] || t[1]>t[2] || t[2]>=t[3] || t[3]>t[4] ||
+        t[4]>=t[5] || t[5]==UINT64_MAX) return 0;
+    uint64_t other[]={t[0],t[1],t[4],t[5]};
+    bool faster=t[5]-t[4]<t[3]-t[2];
+    if (faster && qualifies(reference,second,unit,count,other)) return 2;
+    if (qualifies(reference,first,unit,count,t)) return 1;
+    return !faster && qualifies(reference,second,unit,count,other) ? 2 : 0;
 }
 } // namespace elden::native

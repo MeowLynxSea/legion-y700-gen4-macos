@@ -233,10 +233,39 @@
 
  #include <llvm/Analysis/AliasAnalysis.h>
  #include <llvm/Analysis/AssumptionCache.h>
-@@ -96,16 +97,25 @@
+@@ -96,16 +97,54 @@
          return "Textures of video or BGR10_XR are supported only in fragment functions and kernels";
      if (entry.patchVertices != key.tessellation.vertices) return "The function is not made for the pipeline's patches";
 
++#ifdef ELDEN_GPU_PROFILE
++    elden::native::ProfileInfo info;
++    if (key.stage == shader::Stage::Compute) {
++        auto &f = *entry.function;
++        info.instructions = f.getInstructionCount();
++        info.blocks = f.size();
++        info.inputs = entry.inputs.size();
++        bool position = false;
++        unsigned buffers = 0;
++        for (auto &input : entry.inputs) {
++            auto kind = input.kind();
++            if (kind == "thread_position_in_grid") position = true;
++            else if (kind == "buffer") ++buffers;
++            else if (kind != "threads_per_grid") info.gates |= 8;
++        }
++        if (!libraries.empty() || key.takesCommands || key.codedTextures) info.gates |= 1;
++        if (info.inputs > 10 || info.blocks < 2 || info.blocks > 40 || info.instructions > 256) info.gates |= 2;
++        if (!position || buffers < 2) info.gates |= 4;
++        for (auto &i : llvm::instructions(f)) {
++            if (i.getType()->isVectorTy()) ++info.vectors;
++            auto *call = llvm::dyn_cast<llvm::CallBase>(&i);
++            if (!call || !call->getCalledFunction()) continue;
++            auto name = call->getCalledFunction()->getName();
++            if (name.starts_with("air.simdgroup_matrix")) ++info.matrices;
++            else if (name.starts_with("air.simd")) ++info.collectives;
++            if (name.contains("barrier")) ++info.barriers;
++        }
++    }
++#endif
 +    elden::native::Contract native;
 +    if (key.stage == shader::Stage::Compute && libraries.empty() && !key.takesCommands && !key.codedTextures)
 +        native = elden::native::recognize(entry);
@@ -282,7 +311,7 @@
      if (reply.privateAccesses && indexesVariables(*module)) {
          for (auto &function : *module)
              if (!function.isDeclaration()) unrollLoops(function);
-@@ -135,6 +158,11 @@
+@@ -135,6 +158,18 @@
          stage.codeBytes[1] = taken.codeBytes[0];
          memcpy(reply.bytes.data(), &stage, sizeof stage);
      }
@@ -291,6 +320,13 @@
 +        reply.bytes.resize(start + sizeof native);
 +        memcpy(reply.bytes.data() + start, &native, sizeof native);
 +    }
++#ifdef ELDEN_GPU_PROFILE
++    if (key.stage == shader::Stage::Compute) {
++        size_t start = reply.bytes.size();
++        reply.bytes.resize(start + sizeof info);
++        memcpy(reply.bytes.data() + start, &info, sizeof info);
++    }
++#endif
      return std::move(reply.bytes);
  } catch (const std::exception &e) {
      return std::string(e.what());

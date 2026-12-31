@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+--- a/driver/Buffer.h
++++ b/driver/Buffer.h
+@@ -5,12 +5,21 @@
+ NS_ASSUME_NONNULL_BEGIN
+
+ class SparseTiles;
++// Profile-only: a GPU address which escapes a direct compute encoder
++// must remain stable until the resource is released.
++struct BindingAddress {
++    uint64_t value;
++    AdrenoBuffer *__unsafe_unretained _Nullable owner;
++    operator uint64_t() const;
++};
+
+ constexpr NSUInteger bufferAlignment = 256;            // any texel buffer or linear texture fits at offset zero
+
+ @interface AdrenoBuffer : AdrenoResource <MTLBufferSPI> {
+ @public
+-    uint64_t _address;
++    BindingAddress _address;
++    unsigned _bindings;
++    bool _permanent;
+     NSUInteger _length;
+     VkDeviceSize _memoryOffset;                        // of its first byte in the VkDeviceMemory
+     std::unique_ptr<SparseTiles> _sparse;              // null for a buffer with memory of its own
+@@ -30,6 +39,8 @@
+ // A buffer that gets its place in a heap from bindAtOffset:.
+ - (instancetype)initInHeapOf:(AdrenoDevice *)device memory:(AdrenoMemory *)memory length:(NSUInteger)length options:(MTLResourceOptions)options;
+ - (void)bindAtOffset:(NSUInteger)offset;
++- (bool)acquireMapping:(bool)permanent;
++- (void)releaseMapping;
+ @end
+
+ NS_ASSUME_NONNULL_END
+--- a/driver/Buffer.mm
++++ b/driver/Buffer.mm
+@@ -4,6 +4,14 @@
+ #import "Sparse.h"
+ #import "Tensor.h"
+ #import "Texture.h"
++
++BindingAddress::operator uint64_t() const {
++    if (owner && ![owner acquireMapping:true]) {
++        // Never put a stale or zero address into a command.
++        [NSException raise:NSMallocException format:@"Cannot import a persistent buffer"];
++    }
++    return value;
++}
+
+ @implementation AdrenoBuffer
+
+@@ -41,7 +49,38 @@
+     if (!memory) return nil;
+     self = [self initInHeapOf:device memory:memory length:length options:options];
+     [self bindAtOffset:0];
++    if (self && length >= (1u<<20) && isTracked(options) && getenv("ELDEN_PROFILE_RESIDENCY"))
++        _address.owner = self;
+     return self;
++}
++
++// Only large no-copy buffers. Keep CPU ownership, offset, logical
++// length and hazard identity even when the GPU import is idle.
++- (bool)acquireMapping:(bool)permanent {
++    @synchronized(self) {
++        if (_permanent) return true;
++        auto &a = _memory->_allocation;
++        if (!a.memory) {
++            adreno::Allocation fresh{};
++            auto *pages = static_cast<char *>(a.contents) - a.offset;
++            if (adreno::importPages(_device->_gpu, pages, a.bytes, &fresh)) return false;
++            a.memory = fresh.memory;
++            a.address = fresh.address + a.offset;
++            _address.value = a.address;
++        }
++        if (permanent) _permanent = true;
++        else ++_bindings;
++        return true;
++    }
++}
++- (void)releaseMapping {
++    @synchronized(self) {
++        if (_permanent || --_bindings) return;
++        auto &a = _memory->_allocation;
++        adreno::free(_device->_gpu, a);
++        a.memory = VK_NULL_HANDLE;
++        a.address = _address.value = 0;
++    }
+ }
+
+ - (instancetype)initWithDevice:(AdrenoDevice *)device
+@@ -78,7 +117,7 @@
+
+ - (void)bindAtOffset:(NSUInteger)offset {
+     _memoryOffset = _memory->_allocation.offset + offset;
+-    _address = _memory->_allocation.address + offset;
++    _address.value = _memory->_allocation.address + offset;
+ }
+
+ - (void)dealloc {
+--- a/driver/Memory.mm
++++ b/driver/Memory.mm
+@@ -101,7 +101,10 @@
+ }
+
+ - (void)dealloc {
+-    if (!_allocation.memory) return;
++    if (!_allocation.memory) {
++        if (_deallocator) _deallocator(_bytes, _length);
++        return;
++    }
+     adreno::free(_device->_gpu, _allocation);
+     if (_surface) CFRelease(_surface);
+     else if (!_bytes && !_sparse) _device->_allocatedBytes -= _allocation.bytes;
+--- a/driver/Arguments.h
++++ b/driver/Arguments.h
+@@ -37,10 +37,10 @@
+ class StageArguments {
+ public:
+     // The callers see to it that the objects live, so the table holds plain pointers.
+-    void setBuffer(AdrenoBuffer *_Nullable buffer, NSUInteger offset, NSUInteger index, NSUInteger stride = 0) {
+-        if (!index) { hasLayout=false; vectorAddress=0; }
+-        if (index==26) shapeAddress=0;
+-        _buffers[index] = buffer ? BoundBuffer{buffer->_address, buffer->_length, offset, buffer->_memory, uint32_t(stride)} : BoundBuffer{};
++    void setBuffer(AdrenoBuffer *_Nullable buffer, NSUInteger offset, NSUInteger index, NSUInteger stride = 0, bool leased = false) {
++        if (!index) { hasLayout=false; vectorAddress=0; }
++        if (index==26) shapeAddress=0;
++        _buffers[index] = buffer ? BoundBuffer{leased ? buffer->_address.value : uint64_t(buffer->_address), buffer->_length, offset, buffer->_memory, uint32_t(stride)} : BoundBuffer{};
+         _version++;
+     }
+     void setAddress(uint64_t address, uint64_t bytes, NSUInteger index, NSUInteger stride = 0) {
+--- a/driver/Dispatches.mm
++++ b/driver/Dispatches.mm
+@@ -30,9 +30,29 @@
+     _pipeline = pipeline;
+     _arguments.rewrite();
+ }
++// Upkeep also destroys leases of abandoned command buffers.
++@interface AdrenoComputeLease : NSObject {
++@public
++    AdrenoBuffer *resource;
++}
++@end
++@implementation AdrenoComputeLease
++- (void)dealloc { [resource releaseMapping]; }
++@end
++
+ void Dispatches::setBuffer(AdrenoBuffer *buffer, NSUInteger offset, NSUInteger index) {
+     _recording.upkeep.retain(buffer);
+-    arguments.setBuffer(buffer, offset, index);
++    if (buffer && buffer->_address.owner) {
++        auto *lease = [AdrenoComputeLease new];
++        if (![buffer acquireMapping:false]) {
++            _recording.failWithoutMemoryFor(@"compute buffer import");
++            arguments.setBuffer(nil, offset, index);
++            return;
++        }
++        lease->resource = buffer;
++        _recording.upkeep.retain(lease);
++        arguments.setBuffer(buffer, offset, index, 0, true);
++    } else arguments.setBuffer(buffer, offset, index);
+ }
+ void Dispatches::setThreadgroupMemory(NSUInteger bytes, NSUInteger index) {
+     _threadgroupBytes[index] = uint32_t(bytes);
+--- a/driver/Tensor.mm
++++ b/driver/Tensor.mm
+@@ -150,13 +150,13 @@
+     }
+     memcpy(record.contents, &layout, sizeof layout);
+     std::lock_guard held(lock);
+-    [tensors() setObject:self forKey:@(record->_address)];
++    [tensors() setObject:self forKey:@(uint64_t(record->_address))];
+     return self;
+ }
+ - (void)dealloc {
+     if (!_record) return;
+     std::lock_guard held(lock);
+-    [tensors() removeObjectForKey:@(_record->_address)];
++    [tensors() removeObjectForKey:@(uint64_t(_record->_address))];
+ }
+
+ - (MTLResourceID)gpuResourceID { return {_record->_address}; }

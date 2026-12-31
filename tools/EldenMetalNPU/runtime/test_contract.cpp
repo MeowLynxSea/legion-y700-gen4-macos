@@ -3,7 +3,77 @@
 #include <cassert>
 #include <limits>
 using namespace elden::native;
+static void tileSelection() {
+    uint32_t d[]={1024,1024,64,1,2560,2560,2048,2048,0,0,2097152,2097152,
+                  0x3f800000,0,2,2621440,2621440,2097152,2097152,1,1,0,0,1,64};
+    Plan batch{};
+    assert(interleavedProduct(d,16,16,2,batch));
+    assert(batch.pitch==1280 && batch.elements[0]==2047*1280+64 &&
+           batch.elements[1]==batch.elements[0] && batch.elements[3]==2097152);
+    assert(!interleavedProduct(d,15,16,2,batch) && !interleavedProduct(d,16,16,1,batch));
+    for (auto &word:d) {
+        word^=1;
+        assert(!interleavedProduct(d,16,16,2,batch));
+        word^=1;
+    }
+    d[4]=d[5]=0xffffff80;
+    assert(!interleavedProduct(d,16,16,2,batch));
+    uint32_t tn[]={1024,64,1024,1,2048,2560,2048,2048,0,0,131072,131072,
+                   0x3f800000,0,2,2097152,2621440,131072,131072,1,1,0,0,1,1024};
+    assert(interleavedProduct(tn,16,2,2,batch) && batch.transposeLeft);
+    assert(batch.pitch==1280 && batch.elements[0]==2047*1280+64 &&
+           batch.elements[1]==2097152 && batch.elements[3]==131072);
+    for (auto &word:tn) {
+        word^=1;
+        assert(!interleavedProduct(tn,16,2,2,batch));
+        word^=1;
+    }
+    Plan shape{1024,1024,1,1024};
+    assert(compareTiles(Op::NN,2,shape));
+    assert(compareTiles(Op::NT,2,shape) && !compareTiles(Op::NN,4,shape));
+    assert(!compareTiles(Op::NN,2,{1024,1024,1,1024,1}));
+    assert(compareTiles(Op::NN,2,{1024,1024,2,1024}));
+    assert(compareTiles(Op::NT,2,{1024,1024,4,1024}));
+    assert(!compareTiles(Op::NT,2,{1024,1024,5,8}));
+    assert(matrixTrial(Op::NT,2,{4096,4096,2,64}));
+    assert(!matrixTrial(Op::NT,2,{4096,4096,3,64}));
+    assert(!matrixTrial(Op::NT,2,{4096,4096,2,136}));
+    assert(!matrixTrial(Op::NT,2,{4096,4096,0,8}));
+    assert(!matrixTrial(Op::NN,2,{0xffffffc0,0xffffffc0,UINT32_MAX,8}));
+    assert(!compareTiles(Op::NN,2,{992,1024,1,1024}));
+    assert(!compareTiles(Op::NN,2,{1024,1056,1,1024}));
+    assert(!compareTiles(Op::NN,2,{1024,1024,1,1025}));
+    assert(compareTiles(Op::NN,2,{2048,2048,1,1024}));
+    assert(!compareTiles(Op::NN,2,{2048,2048,1,1032}));
+    assert(!compareTiles(Op::NN,2,{2048,2112,1,8}));
+
+    _Float16 ref[]={1,-1,2}, bad[]={1,-1,3}, flat[]={1,1,1};
+    // The wide kernel misses the 10% threshold but the smaller one clears it.
+    uint64_t times[]={1,101,110,205,210,295};
+    auto select=[&](const void *wide,const void *small) {
+        return selectCandidate(ref,wide,small,2,3,times);
+    };
+    assert(select(ref,ref)==2 && select(ref,nullptr)==0);
+    assert(select(ref,bad)==0 && select(bad,ref)==2);
+    times[3]=190;
+    assert(select(ref,ref)==1 && select(ref,nullptr)==1);
+    assert(select(bad,ref)==2 && select(bad,bad)==0);
+    times[5]=290;
+    assert(select(ref,ref)==1); // prefer the existing kernel on a tie
+    times[5]=280;
+    assert(select(ref,bad)==1 && select(ref,ref)==2);
+    assert(!selectCandidate(flat,flat,flat,2,3,times));
+    assert(!selectCandidate(ref,ref,ref,2,3,nullptr));
+    times[3]=200; times[5]=300;
+    assert(!select(ref,ref)); // exactly 90% is insufficient
+    times[3]=190; times[4]=189;
+    assert(!select(ref,ref)); // overlapping windows
+    times[4]=210; times[5]=UINT64_MAX;
+    assert(!select(ref,ref));
+}
+
 int main() {
+    tileSelection();
     Contract c;
     c.op=Op::NT;
     c.unit=2;

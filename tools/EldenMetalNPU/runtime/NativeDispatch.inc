@@ -8,9 +8,14 @@
 namespace elden::native {
 struct Decision {
     Plan plan;
+#ifdef ELDEN_GPU_PROFILE
+    uint64_t qualification=0;
+#endif
     std::atomic<int> state{0}; // 0 untested, 1 pending, 2 faster, -1 declined
+    Tile tile=Tile::Automatic; // Published once by the transition to state 2.
     bool matches(const Plan &p) const {
-        return plan.x==p.x && plan.y==p.y && plan.z==p.z && plan.k==p.k && plan.epsilon==p.epsilon;
+        return plan.x==p.x && plan.y==p.y && plan.z==p.z && plan.k==p.k && plan.epsilon==p.epsilon &&
+               plan.pitch==p.pitch && plan.transposeLeft==p.transposeLeft;
     }
 };
 // An encoded command buffer can be discarded without ever reaching
@@ -30,11 +35,12 @@ struct Cache {
 };
 
 struct Encoder : gpu::Operations<Encoder,View> {
+    static constexpr unsigned maxBuffers=5; // input, row stats, output, scale, bias
     struct Job {
         AdrenoComputePipeline *pipeline;
         adreno::Dispatch dispatch;
         gpu::Shape shape;
-        View buffers[4];
+        View buffers[maxBuffers];
         unsigned count;
         uint64_t table=0;
     };
@@ -58,7 +64,7 @@ struct Encoder : gpu::Operations<Encoder,View> {
     bool encode(NSString *name,bool fp16,gpu::Shape shape,MTLSize gridSize,NSUInteger threads,
                 std::initializer_list<View> buffers) {
         if (!gridSize.width || !gridSize.height || !gridSize.depth ||
-            std::max({gridSize.width,gridSize.height,gridSize.depth})>65535 || buffers.size()>4) return false;
+            std::max({gridSize.width,gridSize.height,gridSize.depth})>65535 || buffers.size()>maxBuffers) return false;
         auto *p=(AdrenoComputePipeline *)pipes.pipeline(name,fp16);
         if (!p || ![p takesThreadgroup:MTLSizeMake(threads,1,1)] ||
             p.staticThreadgroupMemoryLength>rec.device.maxThreadgroupMemoryLength ||
@@ -76,16 +82,16 @@ struct Encoder : gpu::Operations<Encoder,View> {
     // A fallback allocation in the driver's ordinary Upkeep marks the
     // whole recording out of memory. Keep optional argument storage separate
     // so a failed candidate can be abandoned before recording any commands.
-    bool prepare(bool probe,Slice &clocks) {
+    bool prepare(unsigned clockCount,Slice &clocks) {
         if (!rec.nativeArguments) {
             rec.nativeArguments=std::make_unique<Upkeep>();
             rec.nativeArguments->begin(rec.device);
         }
         auto &pool=*rec.nativeArguments;
         if (pool.lacksMemory()) return false;
-        if (probe) {
-            clocks=pool.allocate(32);
-            memset(clocks.contents,0,32);
+        if (clockCount) {
+            clocks=pool.allocate(clockCount*sizeof(uint64_t));
+            memset(clocks.contents,0,clockCount*sizeof(uint64_t));
         }
         for (auto &j:jobs) {
             StageArguments args{};
@@ -122,10 +128,25 @@ struct Encoder : gpu::Operations<Encoder,View> {
 };
 
 static bool dispatch(Recording &rec,AdrenoComputePipeline *pipeline,const StageArguments &args,
-                     const Constants &constants,const adreno::Dispatch &job) {
-    const auto &c=pipeline->_nativeContract;
+                     const Constants &constants,const adreno::Dispatch &job,
+                     uint64_t *qualification=nullptr) {
+    auto c=pipeline->_nativeContract;
+    Plan p;
+    bool tiled=false;
+#ifdef ELDEN_GPU_PROFILE
+    if (qualification && c.op==Op::None) {
+        const auto &g=job.threadgroups,&t=job.threadsPerThreadgroup;
+        if (job.threadsPerGrid[0] || t[0]!=128 || t[1]!=1 || t[2]!=1 ||
+            !interleavedProduct(args.shape,g[0],g[1],g[2],p)) return false;
+        tiled=true;
+        c={};
+        c.op=p.transposeLeft ? Op::NN : Op::NT;c.a=28;c.b=29;c.y=2;c.unit=2;
+    }
+#else
+    (void)qualification;
+#endif
     const auto &u=pipeline->_kernel.arguments;
-    if (c.y>=literal || u.writtenBuffers!=(1u<<c.y) || u.buffersApart || u.threadgroupBuffers ||
+    if (c.y>=literal || u.writtenBuffers!=(1u<<c.y) || u.buffersApart || (tiled ? u.threadgroupBuffers!=3 : u.threadgroupBuffers!=0) ||
         u.samplers || u.textures[0] || u.textures[1]) return false;
     uint32_t extent[3];
     for (unsigned i=0;i<3;i++) {
@@ -141,8 +162,8 @@ static bool dispatch(Recording &rec,AdrenoComputePipeline *pipeline,const StageA
         const auto &b=args.buffer(s);
         return !b.memory && !b.offset && !b.stride && constants.read(s,b.start,b.length,offset,value);
     };
-    Plan p;
-    if (!resolve(c,extent,read,p)) return false;
+    if (tiled) seen=(1u<<23)|(1u<<26);
+    else if (!resolve(c,extent,read,p)) return false;
     View v[4];
     unsigned slots[]={c.a,c.b,c.c,c.y};
     for (unsigned i=0;i<4;i++) {
@@ -159,11 +180,16 @@ static bool dispatch(Recording &rec,AdrenoComputePipeline *pipeline,const StageA
         auto bytes=p.elements[i]*c.unit;
         if (delta>a.bytes || b.length>a.bytes-delta || b.bytes()<bytes ||
             b.address()%c.unit || b.address()<b.start || b.address()>UINT64_MAX-bytes) return false;
+        if (tiled) {
+            bool dense=i==3 || (i==1 && p.transposeLeft);
+            if (dense ? b.bytes()!=bytes : b.bytes()-bytes>=2ull*p.pitch) return false;
+        }
         v[i]={b.address(),bytes,a.contents ? uintptr_t(a.contents)+delta+b.offset : 0};
         if ((c.op==Op::NN || c.op==Op::NT) && v[i].address%(4*c.unit)) return false;
         for (unsigned j=0;j<i;j++) if (v[i].overlaps(v[j])) return false;
     }
-    if (seen!=u.buffers || v[3].length>(32u<<20)) return false;
+    const bool largeMatrix=matrixTrial(c.op,c.unit,p);
+    if (seen!=u.buffers || v[3].length>((largeMatrix ? 64u : 32u)<<20)) return false;
     std::shared_ptr<Cache> cache;
     std::shared_ptr<Decision> decision;
     @synchronized(pipeline) {
@@ -177,6 +203,17 @@ static bool dispatch(Recording &rec,AdrenoComputePipeline *pipeline,const StageA
             cache->decisions.push_back(decision);
         }
     }
+#ifdef ELDEN_GPU_PROFILE
+    // One identifier per pipeline and layout. Jobs submitted before the
+    // callback can match the proposal but must still execute the original.
+    if (tiled) {
+        static std::atomic<uint64_t> next{0};
+        @synchronized(pipeline) {
+            if (!decision->qualification) decision->qualification=next.fetch_add(1)+1;
+            *qualification=decision->qualification;
+        }
+    }
+#endif
     int state=decision->state.load();
     bool probe=state==0;
     if (probe) {
@@ -185,30 +222,65 @@ static bool dispatch(Recording &rec,AdrenoComputePipeline *pipeline,const StageA
     Encoder encoder(rec,cache->pipelines);
     View original=v[3],saved{};
     if (probe) {
+        // Decline before the first allocation if the two complete snapshots
+        // cannot coexist. Do not cache a temporary shortage as a rejection.
+        constexpr size_t budget=224u<<20;
+        if (rec.nativeBytes>budget || original.length>(budget-rec.nativeBytes)/2) {
+            decision->state=0;
+            return false;
+        }
         saved=encoder.allocate(original.length,MTLResourceStorageModeShared);
-        v[3]=encoder.allocate(original.length,MTLResourceStorageModeShared);
+        if (saved.host) v[3]=encoder.allocate(original.length,MTLResourceStorageModeShared);
         if (!saved.host || !v[3].host) {decision->state=0;return false;}
     }
-    if (!encoder.run(c.op,c.unit==2,p,v[0],v[1],v[2],v[3])) {
-        if (probe) decision->state=-1;
-        return false;
+    bool compare=probe && compareTiles(c.op,c.unit,p);
+    Tile tile=probe && largeMatrix ? Tile::Block64 : decision->tile;
+    auto encode=[&](Tile choice) {
+        return encoder.run(c.op,c.unit==2,p,v[0],v[1],v[2],v[3],choice);
+    };
+    if (!encode(tile)) {
+        if (!probe || !largeMatrix) {
+            if (probe) decision->state=-1;
+            return false;
+        }
+        // No wide pipeline. Qualify the smaller kernel on its own.
+        compare=false;
+        tile=Tile::Block32;
+        if (!encode(tile)) {decision->state=-1;return false;}
     }
     Slice clocks{};
-    if (!encoder.prepare(probe,clocks)) {
+    if (!encoder.prepare(probe ? (compare ? 6 : 4) : 0,clocks)) {
         if (probe) decision->state=0;
         return false;
     }
     auto cmd=rec.commands();
+#ifdef ELDEN_GPU_PROFILE
+    // Surround the entire transaction, including the original and copies
+    // on a probe. Only route 2 actually publishes an optimized output.
+    auto end=rec.gpuProfile.before(rec.upkeep,cmd,pipeline,job,tiled ? args.shape : nullptr,
+                                   probe ? 1 : 2,decision->qualification);
+#endif
     if (!probe) {
         encoder.emit(cmd);
 #ifdef ELDEN_GPU_PROFILE
+        if (end) adreno::writeTimestamp(cmd,end,true);
         if (compute::sampleRate()) ++rec.gpuProfile.nativeUsed[unsigned(c.op)];
 #endif
         return true;
     }
+    // Charge the extra output to the primary encoder's recording budget.
+    // If the optional pipeline or its arguments cannot be built, retain
+    // the existing single-candidate qualification.
+    Encoder alternate(rec,cache->pipelines);
+    View second{};
+    if (compare) {
+        auto scratch=encoder.allocate(original.length,MTLResourceStorageModeShared);
+        if (scratch.host && alternate.run(c.op,true,p,v[0],v[1],v[2],scratch,Tile::Block32) &&
+            alternate.prepare(0,clocks)) second=scratch;
+    }
     // The original writes the application's result on the qualification
     // dispatch. Snapshot before later commands can overwrite it. Time the
-    // two computations separately, excluding the qualification-only copy.
+    // computations separately, excluding the qualification-only copy.
     Barrier all;
     all.add(everyUnit,everyUnit);
     record(cmd,all);
@@ -222,7 +294,14 @@ static bool dispatch(Recording &rec,AdrenoComputePipeline *pipeline,const StageA
     encoder.emit(cmd);
     adreno::writeTimestamp(cmd,clocks.address+24,true);
     record(cmd,all);
+    if (second) {
+        adreno::writeTimestamp(cmd,clocks.address+32,true);
+        alternate.emit(cmd);
+        adreno::writeTimestamp(cmd,clocks.address+40,true);
+        record(cmd,all);
+    }
 #ifdef ELDEN_GPU_PROFILE
+    if (end) adreno::writeTimestamp(cmd,end,true);
     if (compute::sampleRate()) ++rec.gpuProfile.nativeProbe[unsigned(c.op)];
 #endif
     auto result=v[3];
@@ -230,15 +309,22 @@ static bool dispatch(Recording &rec,AdrenoComputePipeline *pipeline,const StageA
     auto op=c.op;
     auto ticket=std::make_shared<ProbeLifetime>(decision);
     rec.nativeChecks.push_back(^(bool ok) {
-        bool use=ok && qualifies(reinterpret_cast<const void *>(saved.host),reinterpret_cast<const void *>(result.host),
-                                 unit,saved.length/unit,clocks.contents);
-        ticket->decision->state.store(use ? 2 : -1);
+        unsigned winner=ok ? selectCandidate(reinterpret_cast<const void *>(saved.host),
+            reinterpret_cast<const void *>(result.host),reinterpret_cast<const void *>(second.host),
+            unit,saved.length/unit,clocks.contents) : 0;
+        Tile chosen=winner==2 ? Tile::Block32 : tile;
+        if (winner) ticket->decision->tile=chosen;
+        ticket->decision->state.store(winner ? 2 : -1);
 #ifdef ELDEN_GPU_PROFILE
         if (compute::sampleRate()) {
-            uint64_t ticks[4]={};
-            if (ok) memcpy(ticks,clocks.contents,sizeof ticks);
-            fprintf(stderr,"NATIVE op=%u size=%llu selected=%d ticks=%llu,%llu\n",unsigned(op),saved.length,int(use),
-                    ticks[1]-ticks[0],ticks[3]-ticks[2]);
+            uint64_t ticks[6]={};
+            if (ok) memcpy(ticks,clocks.contents,(second ? 6 : 4)*sizeof(uint64_t));
+            unsigned width=!winner || chosen==Tile::Automatic ? 0 : chosen==Tile::Block32 ? 32 : 64;
+            bool valid=winner || (ok && agrees(reinterpret_cast<const void *>(saved.host),
+                                    reinterpret_cast<const void *>(result.host),unit,saved.length/unit));
+            fprintf(stderr,"NATIVE op=%u size=%llu selected=%d ticks=%llu,%llu tile=%u alternate=%llu valid=%u qual=%llu\n",
+                    unsigned(op),saved.length,int(winner!=0),ticks[1]-ticks[0],ticks[3]-ticks[2],
+                    width,ticks[5]-ticks[4],unsigned(valid),ticket->decision->qualification);
         }
 #else
         (void)op;
