@@ -2473,3 +2473,19 @@ guards = [
   "test_desktop_extras.py::test_desktop_display_and_gestures",
   "test_pack_eldenpack.py::test_pitfall176_community_store_contract",
 ]
+
+[[pitfalls]]
+id = 177
+workspace_ids = []
+severity = "P0"
+subsystem = "powerkey_watchdog"
+enforcement = "automated_guard"
+summary = "A stalled pstore writer can trap the CPU guard with interrupts masked. Bound contention and persist the reset cause before diagnostics. Bound refresh retries and console queries, and honor the original sleep deadline after delayed publication."
+guards = [
+  "test_verify_release.py::test_watchdog_cause_precedes_console_output",
+  "test_prebuilt_and_macos_assembly.py::test_driver_check_distinguishes_current_build_from_legacy_archive",
+  "scripts/run_upstream_host_tests.sh::suite:policy_host",
+  "scripts/run_upstream_host_tests.sh::suite:dpu_refresh_host",
+  "tools/EldenPowerKeySleep/test_powerkey_bridge.sh::token:stalled configd",
+  "test_toolkit_setup_and_blackbox.py::test_blackbox_wake_handoff_log_window",
+]

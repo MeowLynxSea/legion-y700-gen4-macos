@@ -783,6 +783,13 @@ launchctl() {
         default = preview()
         self.assertIn("log show --last 10m", default)
         self.assertIn("最近 60 分钟电源键", default)
+        self.assertIn("machdep.erhai_panic_area", default)
+        source = collector.read_text()
+        self.assertIn("sysctl -n machdep.erhai_panic_area", source)
+        predicate = source.split("lock_events='", 1)[1].split("'", 1)[0]
+        for token in ("NativeGopDisplay", "Sm8750Dpu", "Sm8750Gpu", "Sm8750Sleep", "ErhaiButtons",
+                      "powerd", "erhai-boot-guard", "sm8750-stuck:", "s2idle"):
+            self.assertIn(token, predicate)
         explicit = preview("--minutes", "7")
         self.assertIn("log show --last 7m", explicit)
         self.assertIn("最近 7 分钟电源键", explicit)

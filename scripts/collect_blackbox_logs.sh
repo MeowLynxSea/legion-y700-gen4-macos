@@ -6,7 +6,7 @@
 # Reads the 3 hardware black-box sysctls backed by TB322FC reserved DRAM & PMK8550 SDAM2:
 #   1. machdep.sm8750_last_reset   (erhai-reset-cause-sdam=0x6e: orderly / panic / watchdog / boot-guard)
 #   2. machdep.sm8750_last_panic   (erhai-panic-record=0xc2200000: panic record & backtrace)
-#   3. machdep.sm8750_last_console (pstore-console=0xc2000000, 2 MiB ring: last boot kernel log before reset)
+#   3. machdep.sm8750_last_console (voted console mirror in erhai-panic-record)
 #
 # Usage (run on the tablet inside macOS Terminal):
 #   sudo bash scripts/collect_blackbox_logs.sh
@@ -289,7 +289,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
 [DRY-RUN] 目标输出目录: $preview
 [DRY-RUN] 自动脱敏: $( [ "$SANITIZE" -eq 1 ] && echo "开启" || echo "关闭" )
 [DRY-RUN] 将采集以下黑匣子与诊断项:
-  1. blackbox-last-reset.txt   <- sysctl -n machdep.sm8750_last_reset
+  1. blackbox-last-reset.txt   <- sysctl -n machdep.sm8750_last_reset / machdep.erhai_panic_area
   2. blackbox-last-panic.txt   <- sysctl -n machdep.sm8750_last_panic
   3. blackbox-last-console.txt <- sysctl -n machdep.sm8750_last_console
   4. current-dmesg.txt         <- dmesg
@@ -321,6 +321,8 @@ echo "==> [1/6] 读取三大硬件黑匣子 (last_reset / last_panic / last_cons
 {
   echo "=== machdep.sm8750_last_reset (SDAM2 0x6e) ==="
   sysctl -n machdep.sm8750_last_reset 2>&1 || true
+  echo "=== machdep.erhai_panic_area (previous boot retention) ==="
+  sysctl -n machdep.erhai_panic_area 2>&1 || true
 } | sanitize_stream > "$OUT_DIR/blackbox-last-reset.txt"
 
 {
@@ -376,6 +378,7 @@ echo "==> [3/6] 采集关键硬件状态遥测 (电源/双口USB/传感器/温�
   echo "=== machdep.sm8750_wifi_ps ==="
   sysctl -n machdep.sm8750_wifi_ps 2>&1 || true
   echo "=== powerkey / FUS transition state ==="
+  sysctl kern.boottime machdep.erhai_boot_guard machdep.sm8750_sleep 2>&1 || true
   sysctl machdep.sm8750_policy_key_mode machdep.sm8750_policy_sleep_defer \
     machdep.sm8750_policy_sleep_protocol machdep.sm8750_policy_sleep_ack \
     machdep.sm8750_policy_sleep_cancel 2>&1 || true
@@ -402,9 +405,13 @@ if [ "$SKIP_SYSTEM_LOG" -eq 0 ]; then
   echo "==> [5/6] 采集最近 ${MINUTES} 分钟系统日志 (log show)..."
   { log show --last "${MINUTES}m" --style compact 2>&1 || true; } | sanitize_stream > "$OUT_DIR/system-log.txt"
   # A forced restart may go through Android before the user can collect the preceding login.
-  lock_events='subsystem == "org.elden.powerkey-sleep" OR process IN {"elden-unlockd", "elden-refreshd"}
+  lock_events='subsystem == "org.elden.powerkey-sleep" OR process IN {"elden-unlockd", "elden-refreshd", "powerd"}
     OR eventMessage CONTAINS "[EldenUnlockPlugin]" OR eventMessage CONTAINS "[EldenStatus]"
     OR eventMessage CONTAINS "Sm8750Policy" OR eventMessage CONTAINS "_CGXPackagesSetWindowConstraints"
+    OR eventMessage CONTAINS "NativeGopDisplay" OR eventMessage CONTAINS "Sm8750Dpu"
+    OR eventMessage CONTAINS "Sm8750Gpu" OR eventMessage CONTAINS "Sm8750Sleep"
+    OR eventMessage CONTAINS "ErhaiButtons" OR eventMessage CONTAINS "erhai-boot-guard"
+    OR eventMessage CONTAINS "sm8750-stuck:" OR eventMessage CONTAINS "s2idle"
     OR eventMessage CONTAINS "Display reconfiguration"'
   { log show --last "${LOCK_MINUTES}m" --style compact --predicate "$lock_events" 2>&1 || true; } |
     sanitize_stream > "$OUT_DIR/powerkey-lock-sleep.txt"

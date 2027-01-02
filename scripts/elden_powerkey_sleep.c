@@ -45,6 +45,7 @@ extern char **environ;
 
 #define kDeferWatchdogMs         10000
 #define kCancelSafetyMarginMs    800  // 500 ms fallback timer plus scheduling margin
+#define kUnknownConsoleUid       ((uid_t)-1)
 #ifndef kBridgePath
 #define kBridgePath              "/usr/local/libexec/elden-powerkey-sleep"
 #endif
@@ -116,6 +117,10 @@ static os_log_t bridge_log(void) {
 
 static uint64_t now_ms(void) {
   return eldenMonotonicMs();
+}
+
+static uint64_t uptime_ms(void) {
+  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / NSEC_PER_MSEC;
 }
 
 static void sleep_us(useconds_t us) {
@@ -235,20 +240,44 @@ static bool lock_on_sleep_enabled(void) {
 }
 
 #ifndef ELDEN_POWERKEY_TEST_HARNESS
-static bool is_console_at_loginwindow(uid_t *outDesktopUid) {
+static uid_t query_console_uid(void) {
   uid_t uid = 0;
   gid_t gid = 0;
   CFStringRef user = SCDynamicStoreCopyConsoleUser(NULL, &uid, &gid);
-  if (!user) {
-    if (outDesktopUid) *outDesktopUid = 0;
-    return true;
-  }
-  bool atLogin = (uid == 0 || CFEqual(user, CFSTR("loginwindow")) || CFStringGetLength(user) == 0);
+  if (!user) return console_uid_is_root() ? 0 : kUnknownConsoleUid;
+  if (CFEqual(user, CFSTR("loginwindow")) || CFStringGetLength(user) == 0) uid = 0;
   CFRelease(user);
-  if (outDesktopUid) *outDesktopUid = atLogin ? 0 : uid;
-  return atLogin;
+  return uid;
+}
+#endif
+
+// configd can stall during wake. Keep at most one RPC in flight and never
+// reuse a late result for another console observation.
+static uid_t console_uid(void) {
+  static dispatch_once_t once;
+  static dispatch_semaphore_t slot;
+  dispatch_once(&once, ^{ slot = dispatch_semaphore_create(1); });
+  dispatch_time_t limit = dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC);
+  if (dispatch_semaphore_wait(slot, limit)) {
+    PKLOG("previous console query still pending");
+    return kUnknownConsoleUid;
+  }
+  dispatch_group_t group = dispatch_group_create();
+  __block uid_t uid = kUnknownConsoleUid;
+  dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    uid = query_console_uid();
+    dispatch_semaphore_signal(slot);
+  });
+  long timedOut = dispatch_group_wait(group, limit);
+  dispatch_release(group);
+  if (timedOut) {
+    PKLOG("console query timed out");
+    return kUnknownConsoleUid;
+  }
+  return uid;
 }
 
+#ifndef ELDEN_POWERKEY_TEST_HARNESS
 // An unavailable status RPC cannot establish that the native lock is selected.
 static int unlock_authdb_status(void) {
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -322,12 +351,11 @@ static int spawn_bounded(char *const argv[], uint64_t timeoutMs) {
 // Invoked through launchctl asuser + sudo -u by the root bridge. The native
 // loginwindow path also works when EldenUnlock has never been installed.
 static int lock_native_session(void) {
-  uid_t desktopUid = 0;
   if (geteuid() < 500) return EX_NOPERM;
   int gate = eldenTryLockSwitch();
   if (gate < 0) return errno == EWOULDBLOCK ? EX_TEMPFAIL : EXIT_FAILURE;
   int result = EX_TEMPFAIL;
-  if (!is_console_at_loginwindow(&desktopUid) && desktopUid == geteuid() &&
+  if (console_uid() == geteuid() &&
       eldenSessionOnConsole(true) && !CGDisplayIsAsleep(CGMainDisplayID())) {
     result = eldenSubmitLoginSwitch(gate, false, true);
   }
@@ -335,7 +363,7 @@ static int lock_native_session(void) {
   return result;
 }
 
-static int spawn_lock_in_session(uid_t desktopUid, const char *subcmd) {
+static int spawn_lock_in_session(uid_t desktopUid, const char *subcmd, uint64_t deadline) {
   if (desktopUid < 500) return EXIT_FAILURE;
   const bool native = strcmp(subcmd, "lock-native") == 0;
   const char *tool = native ? kBridgePath : kUnlockCtlPath;
@@ -346,7 +374,10 @@ static int spawn_lock_in_session(uid_t desktopUid, const char *subcmd) {
   snprintf(userSpec, sizeof(userSpec), "#%u", (unsigned)desktopUid);
   char *const argv[] = {"/bin/launchctl", "asuser", uidBuf, "/usr/bin/sudo", "-u", userSpec,
                         (char *)tool, (char *)subcmd, NULL};
-  return spawn_bounded(argv, native ? 8500 : 3600);
+  const uint64_t now = now_ms();
+  if (now >= deadline) return EX_TEMPFAIL;
+  const uint64_t timeout = native ? 8500 : 3600;
+  return spawn_bounded(argv, MIN(timeout, deadline - now));
 }
 
 static void cancel_pending_wake_rescue(void) {
@@ -361,13 +392,12 @@ static bool current_display_request(uint64_t gen) {
 // Cover one ctl verification window without following the user into another session.
 static bool request_display_lock(uint64_t gen, const char *command) {
   const uint64_t start = now_ms();
-  uid_t uid = 0;
-  if (is_console_at_loginwindow(&uid)) return false;
+  uid_t uid = console_uid();
+  if (!uid || uid == kUnknownConsoleUid) return false;
   if (strcmp(command, "rescue-native-lock") == 0 && unlock_authdb_status() != 1) return false;
   while (current_display_request(gen) && now_ms() - start < 4000ULL) {
-    uid_t current = 0;
-    if (is_console_at_loginwindow(&current) || current != uid) return false;
-    int rc = spawn_lock_in_session(uid, command);
+    if (console_uid() != uid) return false;
+    int rc = spawn_lock_in_session(uid, command, UINT64_MAX);
     PKLOG("request_display_lock cmd=%{public}s uid=%u rc=%d", command, (unsigned)uid, rc);
     if (rc != EX_TEMPFAIL) return rc == 0;
     sleep_us(200000);
@@ -448,7 +478,8 @@ static EldenLockTransition lock_transition(void) {
 }
 
 // Never infer readiness from an idle fence alone: OFFCONSOLE often precedes INVOKE.
-static LockCheck check_lock(const LockRequest *request, const EldenLockTransition *state) {
+static LockCheck check_lock(const LockRequest *request, const EldenLockTransition *state, uid_t uid) {
+  if (uid == kUnknownConsoleUid) return kUnlocked;
   const uint64_t now = now_ms();
   if (strcmp(state->phase, "UNLOCKING") == 0 &&
       (state->phaseMs >= request->startMs || eldenAgeWithin(now, state->phaseMs, 10000))) return kUnlocked;
@@ -457,15 +488,16 @@ static LockCheck check_lock(const LockRequest *request, const EldenLockTransitio
   if (request->shownMs && (state->phaseMs != request->shownMs || strcmp(state->phase, "SHOWN") != 0))
     return kUnlocked;
   if (eldenTransitionReason(state, now)) return kWaiting;
-  if (!request->requireLogin) return is_console_at_loginwindow(NULL) ? kUnlocked : kReady;
-  if (!is_console_at_loginwindow(NULL) || !console_uid_is_root()) return kWaiting;
+  if (!request->requireLogin) return uid == 0 ? kUnlocked : kReady;
+  if (uid != 0 || !console_uid_is_root()) return kWaiting;
   if (request->requirePlugin && !eldenLockShown(state, request->switchStartMs, now)) return kWaiting;
   return kReady;
 }
 
 static bool lock_still_ready(const LockRequest *request) {
+  uid_t uid = console_uid();
   EldenLockTransition state = lock_transition();
-  return check_lock(request, &state) == kReady;
+  return check_lock(request, &state, uid) == kReady;
 }
 
 // Preserve the cancellable sequence during the optional QuickWake hold.
@@ -525,7 +557,7 @@ static bool wait_for_lock(io_service_t svc, LockRequest *request, uint64_t start
 
   if (submit) {
     EldenLockTransition state = lock_transition();
-    if (check_lock(request, &state) == kUnlocked) return false;
+    if (check_lock(request, &state, desktopUid) == kUnlocked) return false;
     request->switchStartMs = eldenAgeWithin(now_ms(), state.pendingMs, 15000) ? state.pendingMs : start;
     if (!record_handoff(request)) return false;
     if (request->requirePlugin) {
@@ -534,6 +566,7 @@ static bool wait_for_lock(io_service_t svc, LockRequest *request, uint64_t start
       write_shared_file(kPowerKeyAckPath, "");
       write_shared_file(kPowerKeyReqPath, reqBuf);
       post_notify(kNotifyPrelock);
+      PKLOG("pseq=%llu prelock sent after %llu ms", (unsigned long long)seq, now_ms() - start);
     }
   } else if (alreadyLocked) {
     pthread_mutex_lock(&gLock);
@@ -551,8 +584,10 @@ static bool wait_for_lock(io_service_t svc, LockRequest *request, uint64_t start
 
   uint64_t nextFallback = start + (request->requirePlugin ? 300 : 0);
   while (now_ms() < deadline && is_seq_still_pending(svc, seq)) {
+    uid_t current = console_uid();
+    if (current == kUnknownConsoleUid || now_ms() >= deadline) return false;
     EldenLockTransition state = lock_transition();
-    bool login = is_console_at_loginwindow(NULL);
+    bool login = current == 0;
     if (eldenAgeWithin(now_ms(), state.pendingMs, 15000)) request->switchStartMs = state.pendingMs;
     if (loginSeen && !login) return false;
     if (login) loginSeen = true;
@@ -569,7 +604,7 @@ static bool wait_for_lock(io_service_t svc, LockRequest *request, uint64_t start
       }
     }
 
-    LockCheck readiness = check_lock(request, &state);
+    LockCheck readiness = check_lock(request, &state, current);
     if (readiness == kUnlocked) return false;
     if (offConsole && readiness == kReady) {
       if (request->requirePlugin) request->shownMs = state.phaseMs;
@@ -579,9 +614,8 @@ static bool wait_for_lock(io_service_t svc, LockRequest *request, uint64_t start
     // Both helpers verify the original Aqua session under the same switch gate.
     if (submit && !owner && !offConsole && !login && now_ms() >= nextFallback &&
         now_ms() - start < 1500 && !eldenTransitionReason(&state, now_ms())) {
-      uid_t current = 0;
-      if (is_console_at_loginwindow(&current) || current != desktopUid) return false;
-      int rc = spawn_lock_in_session(desktopUid, request->requirePlugin ? "lock" : "lock-native");
+      if (current != desktopUid) return false;
+      int rc = spawn_lock_in_session(desktopUid, request->requirePlugin ? "lock" : "lock-native", deadline);
       PKLOG("pseq=%llu session lock rc=%d", (unsigned long long)seq, rc);
       if (rc == 0) offConsole = true;
       nextFallback = rc == EX_TEMPFAIL ? now_ms() + 200 : UINT64_MAX;
@@ -604,29 +638,51 @@ static void *power_sleep_worker(void *arg) {
     IOObjectRelease(svc);
     return NULL;
   }
-  const uint64_t deadline = start + deferMs - kCancelSafetyMarginMs;
+  // Policy uses mach_absolute_time (uptime). FUS timestamps include suspend
+  // time, so translate the remaining duration, never the absolute timestamp.
+  uint64_t expires = start + deferMs;
+  uint64_t kernelDeadline = 0;
+  if (read_u64_prop(svc, CFSTR("sm8750-policy-power-sleep-deadline-ms"), &kernelDeadline)) {
+    uint64_t now = now_ms();
+    uint64_t uptime = uptime_ms();
+    uint64_t remaining = kernelDeadline > uptime ? kernelDeadline - uptime : 0;
+    if (now + remaining < expires) expires = now + remaining;
+  }
+  const uint64_t deadline = expires - kCancelSafetyMarginMs;
   cancel_pending_wake_rescue();
-  uid_t desktopUid = 0;
-  bool alreadyLocked = is_console_at_loginwindow(&desktopUid);
+  if (now_ms() >= deadline) {
+    cancel_kernel_sleep(seq, "late_delivery");
+    IOObjectRelease(svc);
+    return NULL;
+  }
+  int mode = key_mode();
+  PKLOG("pseq=%llu key_mode=%d deadline_ms=%llu", seq, mode, deadline);
+  uid_t desktopUid = console_uid();
+  if (desktopUid == kUnknownConsoleUid) {
+    if (is_seq_still_pending(svc, seq)) cancel_kernel_sleep(seq, "console_unavailable");
+    IOObjectRelease(svc);
+    return NULL;
+  }
+  bool alreadyLocked = desktopUid == 0;
   int authdb = unlock_authdb_status();
   if (authdb < 0) {
     if (is_seq_still_pending(svc, seq)) cancel_kernel_sleep(seq, "authdb_status_unavailable");
     IOObjectRelease(svc);
     return NULL;
   }
-  bool requireLogin = alreadyLocked || key_mode() != 0 || (lock_on_sleep_enabled() && authdb);
+  bool requireLogin = alreadyLocked || mode != 0 || (lock_on_sleep_enabled() && authdb);
   LockRequest request = {.seq = seq, .startMs = start, .requireLogin = requireLogin,
                          .requirePlugin = requireLogin && authdb};
   PKLOG("pseq=%llu alreadyLocked=%d requireLogin=%d plugin=%d",
         (unsigned long long)seq, alreadyLocked, requireLogin, request.requirePlugin);
 
-  bool ready = is_seq_still_pending(svc, seq) &&
+  bool ready = now_ms() < deadline && is_seq_still_pending(svc, seq) &&
       wait_for_lock(svc, &request, start, deadline, desktopUid, alreadyLocked);
   finish_handoff(&request, ready);
   if (ready && now_ms() < deadline && is_seq_still_pending(svc, seq)) {
     // Recheck after the last console notification and again after QuickWake.
     sleep_us(20000);
-    quick_wake_window(svc, &request, start);
+    quick_wake_window(svc, &request, expires - deferMs);
   }
   if (!is_seq_still_pending(svc, seq)) {
     notify_cancel_if_latest(seq);
@@ -641,7 +697,7 @@ static void *power_sleep_worker(void *arg) {
         gDisplayAck = (LockRequest){0};
         cancel_kernel_sleep(seq, "ack_failed");
       } else {
-        PKLOG("pseq=%llu lock ready, ACK", (unsigned long long)seq);
+        PKLOG("pseq=%llu lock ready, ACK after %llu ms", (unsigned long long)seq, now_ms() - start);
       }
     }
     pthread_mutex_unlock(&gLock);
@@ -661,13 +717,18 @@ static void *sleep_display_now_legacy(void *arg) {
     LockRequest ack = gDisplayAck;
     pthread_mutex_unlock(&gLock);
     if (ack.seq == powerSeq && __atomic_load_n(&gLatestPowerSeq, __ATOMIC_ACQUIRE) == powerSeq &&
-        lock_still_ready(&ack) && current_display_request(gen)) (void)display_sleep_now();
+        lock_still_ready(&ack) && current_display_request(gen)) {
+      PKLOG("pseq=%llu requesting display sleep", powerSeq);
+      (void)display_sleep_now();
+    }
     return NULL;
   }
 
   // A direct display event (legacy kernel or system sleep off) has no pseq.
   const uint64_t start = now_ms();
-  bool login = is_console_at_loginwindow(NULL);
+  uid_t uid = console_uid();
+  if (uid == kUnknownConsoleUid) return NULL;
+  bool login = uid == 0;
   int authdb = unlock_authdb_status();
   if (authdb < 0) return NULL;
   int mode = key_mode();
@@ -676,9 +737,10 @@ static void *sleep_display_now_legacy(void *arg) {
                          .requirePlugin = authdb};
   bool submitted = login || !request.requireLogin;
   while (current_display_request(gen) && now_ms() - start < 10000) {
+    uid_t current = console_uid();
     EldenLockTransition state = lock_transition();
-    LockCheck readiness = check_lock(&request, &state);
-    if (readiness == kUnlocked || (login && !is_console_at_loginwindow(NULL))) return NULL;
+    LockCheck readiness = check_lock(&request, &state, current);
+    if (readiness == kUnlocked || (login && current != 0)) return NULL;
     if (submitted && readiness == kReady) {
       if (request.requirePlugin) request.shownMs = state.phaseMs;
       if (mode != 2 && current_display_request(gen) && lock_still_ready(&request))
@@ -717,6 +779,8 @@ static void check_and_fire(BridgeState *st) {
       st->lastPowerSeq = pseq;
       st->havePowerSeq = true;
     } else if (pseq > st->lastPowerSeq) {
+      const uint64_t received = now_ms();
+      PKLOG("pseq=%llu received at %llu ms", pseq, received);
       st->lastPowerSeq = pseq;
       __atomic_store_n(&gLatestPowerSeq, pseq, __ATOMIC_RELEASE);
       PowerSleepTask *task = (PowerSleepTask *)malloc(sizeof(PowerSleepTask));
@@ -724,7 +788,7 @@ static void check_and_fire(BridgeState *st) {
         IOObjectRetain(st->svc);
         task->svc = st->svc;
         task->seq = pseq;
-        task->startMs = now_ms();
+        task->startMs = received;
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
@@ -759,7 +823,7 @@ static void check_and_fire(BridgeState *st) {
       st->haveDisplaySeq = true;
     } else if (dseq > st->lastDisplaySeq) {
       st->lastDisplaySeq = dseq;
-      PKLOG("dseq=%llu received", (unsigned long long)dseq);
+      PKLOG("dseq=%llu received pseq=%llu", dseq, powerSeq);
       // The event loop must remain available to invalidate a slow ctl on wake.
       schedule_display_worker(sleep_display_now_legacy, powerSeq);
     }

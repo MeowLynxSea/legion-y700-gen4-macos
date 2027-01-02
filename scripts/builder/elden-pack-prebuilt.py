@@ -727,12 +727,17 @@ DRIVER_MARKERS = (
 )
 
 
-def check_driver_objects(modules, read_object) -> list[str]:
+def check_driver_objects(modules, read_object, version: str) -> list[str]:
     issues = []
-    for module, name, marker, feature in DRIVER_MARKERS:
-        if module not in modules:
-            continue
-        path = f"native-kexts/{module}/{name}"
+    checks = [(f"native-kexts/{module}/{name}", marker, feature, module)
+              for module, name, marker, feature in DRIVER_MARKERS if module in modules]
+    if version.startswith("1.1.") and "Sm8750Policy" in modules:
+        checks.extend([
+            ("builder/out/k27/kernel.macho", b"SDAM cause %#x", "bounded console watchdog fix", "XNU"),
+            ("native-kexts/Sm8750Policy/Sm8750Policy.o", b"sm8750-policy-power-sleep-deadline-ms",
+             "power-key deadline", "Sm8750Policy"),
+        ])
+    for path, marker, feature, module in checks:
         try:
             data = read_object(path)
         except FileNotFoundError:
@@ -844,7 +849,7 @@ def pack_prebuilt(
     if upstream_version.startswith("1."):
         # A paired NPU build retains the verified base release's menu and sleep driver.
         checked = [m for m in modules if m != "Sm8750Policy"] if reuse_verified_base else modules
-        issues = check_driver_objects(checked, lambda path: (out / path).read_bytes())
+        issues = check_driver_objects(checked, lambda path: (out / path).read_bytes(), upstream_version)
         if issues:
             raise ValueError("Stale kernel drivers:\n  - " + "\n  - ".join(issues))
 
@@ -1288,7 +1293,7 @@ def verify_prebuilt_dist(dist: Path, cfg: dict, *, require_current_drivers: bool
                             return obj.read()
 
                     modules = cfg.get("profiles", {}).get(manifest.get("profile"), {}).get("modules", manifest_mods)
-                    violations.extend(check_driver_objects(modules, read_object))
+                    violations.extend(check_driver_objects(modules, read_object, manifest.get("upstream_version", "")))
                 for member in tar.getmembers():
                     rel = PurePosixPath(member.name)
                     if rel.is_absolute() or ".." in rel.parts or not rel.parts:

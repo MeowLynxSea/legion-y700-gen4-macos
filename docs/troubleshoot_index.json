@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 237,
+    "total": 238,
     "troubleshooting": 38,
-    "pitfalls": 176,
+    "pitfalls": 177,
     "playbook": 23
   },
   "entries": [
@@ -26,8 +26,10 @@
         "SDAM2",
         "erhai-panic-record=0xc2200000",
         "machdep.sm8750_last_panic",
-        "pstore-console=0xc2000000",
-        "machdep.sm8750_last_console"
+        "machdep.sm8750_last_console",
+        "erhai-panic-record",
+        "blackbox-last-reset.txt",
+        "machdep.erhai_panic_area"
       ],
       "excerpt": "Y700 四代（`TB322FC`）的默认内核启动参数已经全程开启三套跨重启保留的硬件黑匣子： 复位原因黑匣子（`erhai-reset-cause-sdam=0x6e` → `machdep.sm8750_last_reset`）：保存在 PMK8550 PMIC 的 `SDAM2` 非易失寄存器里，明确记录上一次是如何结束的（正常重启 / 内核 panic / 看门狗超时 / 启动守卫复位）。 内核崩溃现场黑匣子（`erhai-p…"
     },
@@ -5089,7 +5091,7 @@
       "section": "#176",
       "anchor": "",
       "start_line": 2463,
-      "end_line": 2475,
+      "end_line": 2476,
       "title": "Pitfall #176 [P1] plugin_store_lifecycle",
       "display_title": "plugin_store_lifecycle",
       "severity": "P1",
@@ -5102,6 +5104,28 @@
         "plugin_store_lifecycle"
       ],
       "excerpt": "Bind listings to the publishing repository, validate downloads, invalidate changed approvals and allow uninstall before approval. Each desktop plugin must start independently. The app library uses the primary screen when the gesture panel…"
+    },
+    {
+      "id": "pitfall:177",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#177",
+      "anchor": "",
+      "start_line": 2478,
+      "end_line": 2491,
+      "title": "Pitfall #177 [P0] powerkey_watchdog",
+      "display_title": "powerkey_watchdog",
+      "severity": "P0",
+      "subsystem": "powerkey_watchdog",
+      "pitfalls": [
+        177
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "powerkey_watchdog"
+      ],
+      "excerpt": "A stalled pstore writer can trap the CPU guard with interrupts masked. Bound contention and persist the reset cause before diagnostics. Bound refresh retries and console queries, and honor the original sleep deadline after delayed publicat…"
     },
     {
       "id": "playbook:playbook",

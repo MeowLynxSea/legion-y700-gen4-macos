@@ -344,6 +344,18 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             PREBUILT.pack_prebuilt(**args)
             self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True), [])
 
+            (repo / "VERSION").write_text("1.1.0\n")
+            with self.assertRaisesRegex(ValueError, "bounded console watchdog"):
+                PREBUILT.pack_prebuilt(**args)
+            with (out / "builder/out/k27/kernel.macho").open("ab") as kernel:
+                kernel.write(b"SDAM cause %#x\0")
+            with self.assertRaisesRegex(ValueError, "missing power-key deadline"):
+                PREBUILT.pack_prebuilt(**args)
+            with policy.open("ab") as obj:
+                obj.write(b"sm8750-policy-power-sleep-deadline-ms\0")
+            PREBUILT.pack_prebuilt(**args)
+            self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True), [])
+
     def test_current_boot_menu_prefers_capable_efi_and_keeps_legacy_install(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -351,6 +363,10 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             for module, name, marker, _ in PREBUILT.DRIVER_MARKERS:
                 with (out / "native-kexts" / module / name).open("ab") as obj:
                     obj.write(marker + b"\0")
+            with (out / "builder/out/k27/kernel.macho").open("ab") as kernel:
+                kernel.write(b"SDAM cause %#x\0")
+            with (out / "native-kexts/Sm8750Policy/Sm8750Policy.o").open("ab") as policy:
+                policy.write(b"sm8750-policy-power-sleep-deadline-ms\0")
             dist = root / "dist"
             args = dict(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile)
             built = out / "UniXNU.efi"

@@ -855,6 +855,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             manifest.write_text(json.dumps(prebuilt))
             old = b"sm8750_policy_sleep_cancel"
             current = old + b"\0sm8750_policy_sleep_protocol\0sm8750-policy-display-sleep-request\0"
+            current += b"sm8750-policy-power-sleep-deadline-ms\0"
             src.write_bytes(old)
             obj.write_bytes(old)
             with self.assertRaisesRegex(SystemExit, "Sm8750Policy.cpp.*sleep protocol v2"):
@@ -3906,6 +3907,27 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         errs_pf = vr.check_thermal_warning_no_emergency_sleep_patch(v11_patch.replace(pf_sec, bad_pf, 1))
         self.assertTrue(any("pressure_filter.cpp" in e for e in errs_pf), errs_pf)
 
+    def test_watchdog_cause_precedes_console_output(self) -> None:
+        import runpy
+
+        split = runpy.run_path(str(REPO_ROOT / "scripts/split_elden_patch.py"))
+
+        patches = REPO_ROOT / "patches/v1.1.0-elden"
+        files = split["parse_file_diffs"]((patches / "08-build-tools-and-signing.patch").read_text())
+        root = "kernel/patches/xnu-12377.121.6/"
+        name = "local/arm64-bound-elden-console-wait.patch"
+        self.assertIn("+" + name, files[root + "series"].splitlines())
+        patch = split["_reconstruct_added_file"](files[root + name])
+        applied = "\n".join(line[1:] for line in patch.splitlines() if line.startswith((" ", "+")))
+        for cause, message in (("GUARD_CPU", "CPU %d"), ("GUARD_HALT", "reboot(2)"), ("GUARD", "not healthy")):
+            self.assertLess(applied.index(f"erhai_reset_cause_set(ERHAI_RESET_{cause})"),
+                            applied.index(f'printf("erhai-boot-guard: {message}'))
+        self.assertLess(applied.index("ERHAI_RESET_GUARD_CPU"), applied.index("sm8750_stuck_dump("))
+        wait = applied.split("while (!os_atomic_cmpxchg(&console_pstore_busy", 1)[1]
+        self.assertRegex(wait, r"\+\+attempts == \d+ .*debug_mode_active\(\).*panic_active\(\)")
+        self.assertIn("ml_set_interrupts_enabled(irq);", wait)
+        self.assertIn("return;", wait)
+
     def test_pitfall171_powerkey_fus_transition_fence_and_safe_cancel_guard(self) -> None:
         """Pitfall #171 (#110/#130): FUS/unlock transition fence, 10s defer + safe cancel sysctl, and os_log telemetry."""
         for series in ("v1.0.0-elden", "v1.1.0-elden"):
@@ -3916,7 +3938,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                 "sysctlSleepCancel",
                 "sm8750_policy_sleep_protocol",
                 "sm8750-policy-display-sleep-request",
-                "if (nowMs >= deferDeadlineMs_)",
+                "nowMs >= deferDeadlineMs_",
                 "if (seq != deferPendingSeq_) return",
                 "cancelled by userspace (safe abort)",
             ):
