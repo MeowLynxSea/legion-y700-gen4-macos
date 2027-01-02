@@ -1113,7 +1113,7 @@ launchctl() {
             "scripts/prepare_stage2b.py",
             "scripts/elden_multiboot.py stage",
             "scripts/elden_multiboot.py doctor",
-            "boot-switch next android",
+            "boot-switch next android --no-reboot",
             "scripts/restore_android_boot.sh",
         ):
             self.assertIn(tok, mb_zh)

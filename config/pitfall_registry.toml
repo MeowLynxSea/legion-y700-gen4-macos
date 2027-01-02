@@ -2641,3 +2641,17 @@ guards = [
   "tests/installer_assembly_smoke.py::test_native_lock_keyboard_before_center_setup",
   "test_on_device_installer.py::test_installer_release_identity",
 ]
+
+[[pitfalls]]
+id = 188
+workspace_ids = []
+severity = "P1"
+subsystem = "android_boot_switch"
+enforcement = "automated_guard"
+summary = "A direct restart from macOS can stall at the Android boot screen. Power off for Android and restart for other targets. Confirm before writing the one-shot selection and restore the previous choice if the power request fails or is cancelled."
+guards = [
+  "tools/EldenStatus/test_boot_switch.sh::token:testBootSwitchFlow()",
+  "tools/EldenStatus/EldenStatus.swift::token:bootSwitchFlow.select(target, response: response)",
+  "patches/v1.1.0-elden/08-build-tools-and-signing.patch::token:target == STAGE0_ID_ANDROID ? \"-h\" : \"-r\"",
+  "test_toolkit_setup_and_blackbox.py::test_docs_cover_blackbox_and_chinese_multiboot_guide",
+]

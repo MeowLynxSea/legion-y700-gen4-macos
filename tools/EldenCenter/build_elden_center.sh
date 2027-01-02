@@ -49,6 +49,7 @@ SIGN_ID="$(elden_find_local_signing_id)"
 
 if [ "$SKIP_TESTS" -eq 0 ]; then
   echo "==> [0/7] Running core Swift host tests..."
+  bash "$TOOLS_DIR/EldenStatus/test_boot_switch.sh"
   bash "$TOOLS_DIR/EldenStatus/test_sleep_policy.sh"
   bash "$TOOLS_DIR/EldenStatus/test_power_profiles.sh"
   bash "$TOOLS_DIR/EldenStatus/test_plugin_system.sh"

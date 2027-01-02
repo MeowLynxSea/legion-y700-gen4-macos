@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 248,
+    "total": 249,
     "troubleshooting": 38,
-    "pitfalls": 187,
+    "pitfalls": 188,
     "playbook": 23
   },
   "entries": [
@@ -5345,7 +5345,7 @@
       "section": "#187",
       "anchor": "",
       "start_line": 2633,
-      "end_line": 2643,
+      "end_line": 2644,
       "title": "Pitfall #187 [P1] installer_cached_assembly",
       "display_title": "installer_cached_assembly",
       "severity": "P1",
@@ -5358,6 +5358,30 @@
         "installer_cached_assembly"
       ],
       "excerpt": "Rebuild the allowlisted assembly tree and release metadata when relinking cached installer images. Otherwise an updated installer may seed an older system without the login keyboard."
+    },
+    {
+      "id": "pitfall:188",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#188",
+      "anchor": "",
+      "start_line": 2646,
+      "end_line": 2657,
+      "title": "Pitfall #188 [P1] android_boot_switch",
+      "display_title": "android_boot_switch",
+      "severity": "P1",
+      "subsystem": "android_boot_switch",
+      "pitfalls": [
+        188
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "android_boot_switch",
+        "bootSwitchFlow.select(target, response: response)",
+        "target == STAGE0_ID_ANDROID ? \"-h\" : \"-r\""
+      ],
+      "excerpt": "A direct restart from macOS can stall at the Android boot screen. Power off for Android and restart for other targets. Confirm before writing the one-shot selection and restore the previous choice if the power request fails or is cancelled."
     },
     {
       "id": "playbook:playbook",
@@ -5719,13 +5743,14 @@
       "section": "5.3",
       "anchor": "",
       "start_line": 223,
-      "end_line": 236,
+      "end_line": 235,
       "title": "5.3 首次切回 Android 对齐缩容分区（仅含 Android 的双/三系统需要）",
       "display_title": "首次切回 Android 对齐缩容分区（仅含 Android 的双/三系统需要）",
       "pitfalls": [
         156
       ],
       "signatures": [
+        "--no-reboot",
         "boot-switch",
         "sda17..sda19",
         "stage0.bin",
@@ -5733,7 +5758,7 @@
         "androidboot.mode=recovery",
         "androidboot.force_normal_boot=0"
       ],
-      "excerpt": "在顶部 `EldenStatus` 菜单栏选择切回 Android 并重启，或在终端/SSH 执行（`boot-switch` 仅设置下次启动目标，必须随后执行 `sudo reboot` 重启）： `boot-switch` 支持目标：`macos` / `linux` / `android` / `menu` / `fastboot`（不支持直接跳 `recovery`）。 仅首次缩容后 Android Recovery 明确要求…"
+      "excerpt": "在 macOS 菜单栏打开 EldenCenter →「切换系统」→ Android →「立即关机」。关机完成后按电源键开机。使用终端或 SSH 时，先执行以下命令预约 Android，再正常关机并按电源键开机。旧版工具省略 `--no-reboot` 会直接重启，可能卡在开机画面。 `boot-switch` 支持目标：`macos` / `linux` / `android` / `menu` / `fastboot`（不支持直接…"
     },
     {
       "id": "playbook:6-5-ai-agent",
@@ -5742,8 +5767,8 @@
       "level": 2,
       "section": "6",
       "anchor": "",
-      "start_line": 238,
-      "end_line": 246,
+      "start_line": 237,
+      "end_line": 245,
       "title": "6. 阶段 5：AI Agent 故障签名与自动化排障速查表",
       "display_title": "阶段 5：AI Agent 故障签名与自动化排障速查表",
       "pitfalls": [],
@@ -5760,8 +5785,8 @@
       "level": 3,
       "section": "6.1",
       "anchor": "",
-      "start_line": 248,
-      "end_line": 264,
+      "start_line": 247,
+      "end_line": 263,
       "title": "6.1 9008、刷写与重启循环类",
       "display_title": "9008、刷写与重启循环类",
       "pitfalls": [
@@ -5801,8 +5826,8 @@
       "level": 3,
       "section": "6.2",
       "anchor": "",
-      "start_line": 266,
-      "end_line": 271,
+      "start_line": 265,
+      "end_line": 270,
       "title": "6.2 机内 3K 触控安装器类",
       "display_title": "机内 3K 触控安装器类",
       "pitfalls": [],
@@ -5822,8 +5847,8 @@
       "level": 3,
       "section": "6.3",
       "anchor": "",
-      "start_line": 273,
-      "end_line": 282,
+      "start_line": 272,
+      "end_line": 281,
       "title": "6.3 macOS 运行、电源、显示与锁屏类",
       "display_title": "macOS 运行、电源、显示与锁屏类",
       "pitfalls": [
@@ -5863,8 +5888,8 @@
       "level": 3,
       "section": "6.4",
       "anchor": "",
-      "start_line": 284,
-      "end_line": 315,
+      "start_line": 283,
+      "end_line": 314,
       "title": "6.4 恢复原厂 Android 引导与分区表",
       "display_title": "恢复原厂 Android 引导与分区表",
       "pitfalls": [],
@@ -5886,8 +5911,8 @@
       "level": 2,
       "section": "7",
       "anchor": "",
-      "start_line": 317,
-      "end_line": 322,
+      "start_line": 316,
+      "end_line": 321,
       "title": "7. 向社区提交排障日志或新任务前的 AI 自检清单",
       "display_title": "向社区提交排障日志或新任务前的 AI 自检清单",
       "pitfalls": [],
