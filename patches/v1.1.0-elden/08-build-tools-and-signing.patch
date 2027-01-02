@@ -11551,6 +11551,91 @@ index 5795c97..dcc39c8 100644
      shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", unixnu_lib / "Checkpoint.h")
  
      rt_dir = board / "RtPropertiesLib"
+diff --git a/tools/boot-switch/boot-switch.c b/tools/boot-switch/boot-switch.c
+index 0279eb6..e20e477 100644
+--- a/tools/boot-switch/boot-switch.c
++++ b/tools/boot-switch/boot-switch.c
+@@ -56,4 +56,6 @@ static void usage(FILE *out)
+ #ifdef __APPLE__
+     fprintf(out, "usage:\n  boot-switch next <macos|linux|android|menu|fastboot> [--no-reboot]\n"
++                 "  Android: power off, then press the power button. Other targets: restart.\n"
++                 "  --no-reboot: only set the next target.\n"
+                  "  boot-switch clear-attempts\n"
+                  "The USB debug channel is set in the boot menu on the ESP: from Ubuntu (boot-switch debug) or at installation.\n");
+@@ -618,5 +620,14 @@ static int trigger_os_reboot(void)
+ #ifdef __APPLE__
+
+-static int macos_kext_op(const char *key, CFTypeRef val)
++static int macos_power_action(unsigned target)
++{
++    if (target == STAGE0_ID_ANDROID)
++        fprintf(stderr, "boot-switch: press the power button after shutdown to enter Android.\n");
++    sync();
++    char *args[] = { "/sbin/shutdown", target == STAGE0_ID_ANDROID ? "-h" : "-r", "now", NULL };
++    return run_argv(args);
++}
++
++static int macos_kext_op(const char *key, CFTypeRef val, unsigned power_target)
+ {
+     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBootMailbox"));
+@@ -629,21 +640,28 @@ static int macos_kext_op(const char *key, CFTypeRef val)
+         kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+     CFDictionarySetValue(d, k, val);
++    CFTypeRef previous = power_target == STAGE0_ID_NONE ? NULL :
++        IORegistryEntryCreateCFProperty(s, CFSTR("pending-next"), kCFAllocatorDefault, 0);
+     kern_return_t kr = IORegistryEntrySetCFProperties(s, d);
+-    CFRelease(d);
+-    CFRelease(k);
+-    IOObjectRelease(s);
++    int rc = -1;
+     if (kr != KERN_SUCCESS) {
+         fprintf(stderr, "boot-switch: ErhaiBootMailbox refused '%s': 0x%x%s\n",
+                 key, kr, kr == kIOReturnNotPrivileged ? " (run as root / sudo)" : "");
+-        return -1;
++    } else if (power_target == STAGE0_ID_NONE || macos_power_action(power_target) == 0) {
++        rc = 0;
++    } else {
++        fprintf(stderr, "boot-switch: system power request failed\n");
++        CFTypeRef current = IORegistryEntryCreateCFProperty(s, CFSTR("pending-next"), kCFAllocatorDefault, 0);
++        if (current && CFEqual(current, val)) {
++            CFDictionarySetValue(d, k, previous ? previous : CFSTR("none"));
++            if (IORegistryEntrySetCFProperties(s, d) != KERN_SUCCESS)
++                fprintf(stderr, "boot-switch: could not restore the previous boot target\n");
++        }
++        if (current) CFRelease(current);
+     }
+-    return 0;
+-}
+-
+-static int trigger_os_reboot(void)
+-{
+-    sync();
+-    char *args[] = { "/sbin/shutdown", "-r", "now", NULL };
+-    return run_argv(args);
++    if (previous) CFRelease(previous);
++    CFRelease(d);
++    CFRelease(k);
++    IOObjectRelease(s);
++    return rc;
+ }
+
+@@ -719,7 +737,7 @@ int main(int argc, char **argv)
+ #elif defined(__APPLE__)
+         CFStringRef v = CFStringCreateWithCString(kCFAllocatorDefault, canonical, kCFStringEncodingUTF8);
+-        int rc = macos_kext_op("request-next", v);
++        int rc = macos_kext_op("request-next", v, opts.no_reboot ? STAGE0_ID_NONE : target_id);
+         CFRelease(v);
+-        return (rc == 0 && (opts.no_reboot || trigger_os_reboot() == 0)) ? 0 : 1;
++        return rc == 0 ? 0 : 1;
+ #endif
+     }
+@@ -735,5 +753,5 @@ int main(int argc, char **argv)
+     return linux_guard_clear(opts.nvram_file) == 0 ? 0 : 1;
+ #elif defined(__APPLE__)
+-    return macos_kext_op("clear-attempts", kCFBooleanTrue) == 0 ? 0 : 1;
++    return macos_kext_op("clear-attempts", kCFBooleanTrue, STAGE0_ID_NONE) == 0 ? 0 : 1;
+ #endif
+ }
 diff --git a/tools/build b/tools/build
 index bb79a6b..070e7e8 100755
 --- a/tools/build

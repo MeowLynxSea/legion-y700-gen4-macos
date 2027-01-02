@@ -276,8 +276,8 @@ def render_deployment_runbook(
         "## 4. Daily OS Switching & 1-Minute Rollback",
         "",
         "- **Hold Vol+ or Vol- at cold boot**: Stage 0 enters `UniXNU.efi` menu immediately.",
-        "- **From macOS or Linux**: `sudo boot-switch next <macos|linux|android|menu|fastboot>`.",
-        "- **From macOS to Android (zero-re-flash)**: Stage 0 reads the PMIC SDAM2 one-shot byte (`0x071 @ 0x50..0x51`), clears it, and jumps straight to the embedded stock Android kernel.",
+        "- **From macOS to Android**: Run `sudo boot-switch next android --no-reboot`, shut down normally, then press the power button. A direct restart can hang at the Android boot screen.",
+        "- **Other targets**: Run `sudo boot-switch next <macos|linux|menu|fastboot>`. Linux also supports `sudo boot-switch next android`.",
         "- **1-Minute Full Stock Rollback**: `scripts/restore_android_boot.sh --boot-img <stock_boot_a.img> --restore-gpt <stock_gpt_main0.bin> --gpt-backup <stock_gpt_backup0.bin>`.",
         "",
     ])

@@ -7,7 +7,7 @@
 > **当前状态诚实说明**：
 > - **多系统引导、图形选单与工具链已完整打通**：
 >   - 开机图形选单（`UniXNU.efi`）已适配 Y700 四代原生 `1904×3040` 竖屏 GOP，通过软件 90° 横屏旋转呈现 **3040×1904 暗色中英双语卡片选单**（最多支持 6 个 OS 卡片），并支持零专有固件合规的运行时触控加载（将本机 `novatek_ts_csot_3k_fw.bin` 放到 `/EFI/UniXNU/touch.bin` 即可直接触控点选，未放时自动无缝退回音量键+电源键操作）。
->   - 系统内一键切换：macOS 侧 [EldenStatus](../tools/EldenStatus) 菜单栏已内置「多系统切换」面板（通过 `ErhaiBootMailbox` IOKit 直连，**免 `sudo` 密码**，一键预约下次重启进入 Android / Linux / 启动菜单并支持随时取消）。
+>   - 在 macOS 菜单栏打开 [EldenCenter](../tools/EldenCenter) 的「切换系统」，可免密选择下一次启动的系统。进入 Android 时先关机再按电源键开机，进入 Linux 或启动菜单时直接重启。
 >   - 离线与机内安装方案：[`elden.py`](../elden.py)（电脑端一键向导）、`scripts/elden_multiboot.py`、`scripts/multiboot/` 与机内触控安装器 `elden-installer-gki-v4.img`（`scripts/installer/elden_on_device_engine.py`）均已打通 **Android（ZUXOS）+ macOS 27.3 + Mainline Linux（`elden-linux`）** 任意组合、**自定义分区比例**、**零专有固件 Linux 预构建包自动下载与本机固件注入（含 `boot-switch` 健康打卡）**、256GB / 512GB / 1TB、A/B 槽、免解 BL 绿锁（单 `boot_a` Stage 0 挂载）及共享 exFAT 分区。
   - **新手推荐入口**：Windows/Mac/Linux 通用请用 `python3 elden.py tablet-installer`（6 秒刷入机内 3K 触控安装器，免手动提固件、触控 `-16G/+16G` 自定义比例一键装三系统）；Mac/Linux 用户也可直接跑 `python3 elden.py` 选三系统自动打包 `linux_rootfs.sparse` 一并刷入。
 > - **实机验证边界**：单系统 macOS 已通过实机长期验证；多系统工具链、3K 旋转选单与 `EldenStatus` 一键切换已通过全部主机 C（ASan/UBSan）、Swift 与 Python 单元测试及 `doctor` 红线门禁，**多系统完整真机刷写切换仍建议动手前务必做好第 1 步的原厂三件套双份备份**。
@@ -209,11 +209,12 @@ qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_stage2b_multib
   - 开机自动弹出 `3040×1904` 暗色中英双语大卡片菜单（默认 10 秒倒计时，并默认开启 `remember_last = true` 自动记住上一次启动的系统于 `macos_nvram` 独立槽位 2；单系统仍保持 0 秒直进；也可在开机瞬间按住音量键强制呼出）。
   - 若打包时传入了 `--touch-fw`（本机触控固件已安装到 `/EFI/UniXNU/touch.bin`），**直接轻点卡片选中、再点一次启动**，底部胶囊支持中英文切换、重启、关机与 Fastboot；未放触控固件时自动使用 **音量加/减选择、电源键确认**。
   - **机内引导设置页与自选 UI 风格**：默认图标版（`theme = "picker"`）与极简黑白主题（`theme = "minimal"`）右上角均提供 **⚙ 齿轮按钮**，点按进入统一触控设置页，可自由选择第一启动位（**上次启动** / 固定系统）、等待时间（3/5/8/10/15 秒）与界面风格（**Picker 模式** / **白底黑字** / **黑底白字**），保存时经 TOML 校验并走 `.tmp`/`.bak` 容灾写回 `unixnu.toml`（保留既有 `rotation = 90 | 270` 等字段）且**当场热切换生效**。离线生成菜单也可通过 `--theme picker|minimal [--invert] [--rotation 270] [--no-remember-last] [--timeout 10] [--include-edl]` 预设。
-- **macOS 菜单栏免密一键切换（推荐）**：
-  - 打开菜单栏 **EldenStatus** 弹窗底部的「**多系统切换**」区域，直接点选 **Android** / **Linux** / **启动菜单**（无需终端、无需 `sudo` 密码），弹窗可选择「立即重启」「稍后重启」或随时点击「取消切换」。
+- **macOS 菜单栏 → EldenCenter → 切换系统**
+  - **Android** 选「立即关机」，关机完成后按电源键开机。直接重启可能卡在开机画面。选「稍后关机」会记住这一次选择，准备好后从苹果菜单点「关机」。旧版面板可选「稍后重启」，再手动关机。
+  - **Linux / 启动菜单** 可选「立即重启」或「稍后重启」。点「取消」保留原来的选择，点页面上的「取消切换」清除已预约的目标。
 - **命令行一键指定下次启动目标**（macOS 镜像内置 `/usr/local/bin/boot-switch`，Linux 侧按 7.3 安装后同样可用）：
   ```bash
-  sudo boot-switch next android   # 下次重启直接进原厂安卓
+  sudo boot-switch next android --no-reboot  # 在 macOS 上预约后正常关机，再按电源键开机
   sudo boot-switch next macos     # 下次重启进 macOS
   sudo boot-switch next linux     # 下次重启进 Linux
   sudo boot-switch next menu      # 下次重启强制停留启动菜单（用于选 iPadOS / Windows 实验项等）
