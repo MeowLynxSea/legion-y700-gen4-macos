@@ -190,10 +190,24 @@ final class BootSwitchFlow {
         var previous = pending
         if let immediate, immediate.target == pending { previous = immediate.previous }
         if pending != target && !write(target) { throw Failure.writeFailed }
-        immediate = nil
-        guard response == .alertFirstButtonReturn else { return }
+        // The driver has committed the choice even if the registry read fails.
         let change = Change(target: target, previous: previous)
         immediate = change
+        if pending != target {
+            let result = read()
+            guard result.available else {
+                try cancelPowerRequest()
+                throw Failure.writeFailed
+            }
+            guard result.pendingNext == target else {
+                immediate = nil
+                throw Failure.writeFailed
+            }
+        }
+        guard response == .alertFirstButtonReturn else {
+            immediate = nil
+            return
+        }
         do {
             try await send(target.powerEvent)
         } catch {
@@ -205,17 +219,25 @@ final class BootSwitchFlow {
 
     func cancelPowerRequest() throws {
         guard let change = immediate else { return }
-        immediate = nil
         // Keep a previously scheduled boot or a newer selection made by another client.
-        guard change.target != change.previous else { return }
+        if change.target != change.previous {
+            let state = read()
+            guard state.available else { throw Failure.restoreFailed }
+            if state.pendingNext == change.target && !writeAndVerify(change.previous) {
+                throw Failure.restoreFailed
+            }
+        }
+        immediate = nil
+    }
+
+    private func writeAndVerify(_ target: BootSwitchTarget) -> Bool {
+        guard write(target) else { return false }
         let state = read()
-        guard state.available else { throw Failure.restoreFailed }
-        guard state.pendingNext == change.target else { return }
-        guard write(change.previous) else { throw Failure.restoreFailed }
+        return state.available && (state.pendingNext ?? .none) == target
     }
 
     func clear() throws {
-        guard write(.none) else { throw Failure.writeFailed }
+        guard writeAndVerify(.none) else { throw Failure.writeFailed }
         immediate = nil
     }
 }
@@ -242,8 +264,6 @@ enum BootSwitchBackend {
         guard service != IO_OBJECT_NULL else { return false }
         defer { IOObjectRelease(service) }
         let dict: NSDictionary = ["request-next": target.rawValue]
-        guard IORegistryEntrySetCFProperties(service, dict) == KERN_SUCCESS else { return false }
-        let state = readState()
-        return state.available && (state.pendingNext ?? .none) == target
+        return IORegistryEntrySetCFProperties(service, dict) == KERN_SUCCESS
     }
 }

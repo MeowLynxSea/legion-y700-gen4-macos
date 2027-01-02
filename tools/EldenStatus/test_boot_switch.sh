@@ -72,9 +72,17 @@ func testBootSwitchFlow() async throws {
     var writes: [BootSwitchTarget] = []
     var events: [AEEventID] = []
     var reject = false
-    let flow = BootSwitchFlow(read: { state }, write: { target in
+    var failedReadbacks = 0
+    var readsToFail = 0
+    let flow = BootSwitchFlow(read: {
+        if readsToFail == 0 { return state }
+        readsToFail -= 1
+        return .unavailable
+    }, write: { target in
         writes.append(target)
         if reject { return false }
+        readsToFail = failedReadbacks
+        failedReadbacks = 0
         state = BootSwitchState.from(properties: [
             "have-android": true, "have-linux": true, "pending-next": target.rawValue,
         ])
@@ -122,6 +130,21 @@ func testBootSwitchFlow() async throws {
     try flow.cancelPowerRequest()
     expect(state.pendingNext == .android, "an explicit deferral keeps the selected target")
     try await flow.select(.menu, response: .alertSecondButtonReturn, send: record)
+    failedReadbacks = 1
+    do {
+        try await flow.select(.android, response: .alertSecondButtonReturn, send: record)
+        expect(false, "a deferred write must be verified")
+    } catch BootSwitchFlow.Failure.writeFailed {}
+    expect(state.pendingNext == .menu, "restore the original choice after a transient readback failure")
+    failedReadbacks = 2
+    do {
+        try await flow.select(.android, response: .alertFirstButtonReturn, send: record)
+        expect(false, "unconfirmed write must block shutdown")
+    } catch BootSwitchFlow.Failure.restoreFailed {}
+    expect(state.pendingNext == .android && events == [kAERestart], "do not write blind or power off")
+    try await flow.select(.android, response: .alertFirstButtonReturn) { _ in }
+    try flow.cancelPowerRequest()
+    expect(state.pendingNext == .menu, "retry after lost readback must retain the original choice")
     do {
         try await flow.select(.android, response: .alertFirstButtonReturn) { _ in
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(errAEEventNotPermitted))
