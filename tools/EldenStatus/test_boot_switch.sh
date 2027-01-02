@@ -103,6 +103,24 @@ func testBootSwitchFlow() async throws {
         throw NSError(domain: NSOSStatusErrorDomain, code: Int(userCanceledErr))
     }
     expect(state.pendingNext == nil, "cancelled shutdown must clear the new selection")
+    try await flow.select(.android, response: .alertFirstButtonReturn) { _ in
+        let count = writes.count
+        try await flow.select(.android, response: .alertFirstButtonReturn) { _ in }
+        expect(writes.count == count, "a repeated selection must not rewrite the mailbox")
+        throw NSError(domain: NSOSStatusErrorDomain, code: Int(userCanceledErr))
+    }
+    expect(state.pendingNext == .android, "a late reply cannot cancel the newer shutdown")
+    try flow.cancelPowerRequest()
+    expect(state.pendingNext == nil, "repeated shutdown must restore the original empty choice")
+    try await flow.select(.menu, response: .alertSecondButtonReturn, send: record)
+    try await flow.select(.android, response: .alertFirstButtonReturn) { _ in }
+    try await flow.select(.linux, response: .alertFirstButtonReturn) { _ in }
+    try flow.cancelPowerRequest()
+    expect(state.pendingNext == .menu, "a replacement restart must restore the deferred choice")
+    try await flow.select(.android, response: .alertFirstButtonReturn) { _ in }
+    try await flow.select(.android, response: .alertSecondButtonReturn, send: record)
+    try flow.cancelPowerRequest()
+    expect(state.pendingNext == .android, "an explicit deferral keeps the selected target")
     try await flow.select(.menu, response: .alertSecondButtonReturn, send: record)
     do {
         try await flow.select(.android, response: .alertFirstButtonReturn) { _ in

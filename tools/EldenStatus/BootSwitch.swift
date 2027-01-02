@@ -184,10 +184,15 @@ final class BootSwitchFlow {
         guard response == .alertFirstButtonReturn || response == .alertSecondButtonReturn else { return }
         let state = read()
         guard state.canRequest(target) else { throw Failure.writeFailed }
-        let change = Change(target: target, previous: state.pendingNext ?? .none)
-        if change.previous != target && !write(target) { throw Failure.writeFailed }
+        let pending = state.pendingNext ?? .none
+        // A second power request can replace one still waiting on an app's save dialog.
+        // Keep the original choice only while the mailbox still holds our target.
+        var previous = pending
+        if let immediate, immediate.target == pending { previous = immediate.previous }
+        if pending != target && !write(target) { throw Failure.writeFailed }
         immediate = nil
         guard response == .alertFirstButtonReturn else { return }
+        let change = Change(target: target, previous: previous)
         immediate = change
         do {
             try await send(target.powerEvent)
