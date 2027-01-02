@@ -6364,3 +6364,74 @@ index f02c4bda..ba8e15f2 100644
  #define GOP_SHOT_ROW_BYTES (GOP_SHOT_WIDTH * 4u)
  #define GOP_SHOT_CHUNK_BYTES 65536u
  #define GOP_SHOT_MAX_DIM 16383u           // 4-byte stride fits UINT16_MAX
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuTiming.h b/drivers/soc/display/Sm8750Dpu/DpuTiming.h
+index 22d68c48..5b46b77d 100644
+--- a/drivers/soc/display/Sm8750Dpu/DpuTiming.h
++++ b/drivers/soc/display/Sm8750Dpu/DpuTiming.h
+@@ -66,14 +66,22 @@ const char *change(Io &io, unsigned ctl, const Mode &from, const Mode &to)
+   cold::Image now, next;
+   if (!cold::image(from, &now) || !cold::image(to, &next)) return "no link timing for the mode";
+   if (waitFlush(io, ctl, ~0u, kLatchUs) < 0) return "an earlier flush is still pending";
+-  if (scanoutKbps(to) > scanoutKbps(from) && !io.bandwidth(scanoutKbps(to))) return "no DRAM bandwidth";
++  const bool raised = scanoutKbps(to) > scanoutKbps(from);
++  if (raised && !io.bandwidth(scanoutKbps(to))) return "no DRAM bandwidth";
+
+   // All words in one frame: from the first half of its picture there is time for them before it ends.
+   const cold::LinkTiming &t = now.timing;
+   const unsigned first = t.vsync + t.vbp, last = first + t.vactive / 2;
++  const uint64_t start = io.nowUs();
++  const uint32_t lineNs = uint32_t(t.htotal * 1000000000ull / now.rate.pclkHz);
+   uintptr_t interrupts;
+   for (;;) {
+-    if (!waitLines(io, first, last, t.vtotal, kLatchUs, uint32_t(t.htotal * 1000000000ull / now.rate.pclkHz))) return "the panel is not scanned";
++    // Missing the scan window at irqOff must not restart the entire timeout.
++    const uint64_t elapsed = io.nowUs() - start;
++    if (elapsed >= kLatchUs || !waitLines(io, first, last, t.vtotal, kLatchUs - uint32_t(elapsed), lineNs)) {
++      if (raised) io.bandwidth(scanoutKbps(from));
++      return "the panel is not scanned";
++    }
+     interrupts = io.irqOff();
+     const uint32_t line = io.rd(intfReg(1, kIntfLineCount));
+     if (line >= first && line <= last) break;
+diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp
+index 55fd3096..100f2112 100644
+--- a/drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp
++++ b/drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp
+@@ -29,7 +29,8 @@ struct Lit {
+   uint32_t frames = 7, flush = 0;
+   unsigned mixed = 0;       // frames whose words are not one mode's, and flushes on top of a pending one
+   unsigned stores = 0;
+-  bool deaf = false, granted = true, lateOnce = false;
++  bool deaf = false, granted = true, lateOnce = false, alwaysLate = false;
++  unsigned masked = 0;
+   std::vector<std::pair<uint32_t, unsigned>> votes;   // and the stores before each
+
+   static void words(std::map<uint64_t, uint32_t> &r, const Mode &m)
+@@ -126,11 +127,12 @@ struct Lit {
+   uint64_t nowUs() { return uint64_t(ns / 1e3); }
+   uintptr_t irqOff()
+   {
+-    if (lateOnce) pass(frame + period() - ns - 2000);   // another thread had the CPU until 2 us before the frame's end
++    ++masked;
++    if (lateOnce || alwaysLate) pass(frame + period() - ns - 2000);
+     lateOnce = false;
+     return 0;
+   }
+-  void irqRestore(uintptr_t) {}
++  void irqRestore(uintptr_t) { --masked; }
+   bool bandwidth(uint32_t kbps)
+   {
+     votes.push_back({kbps, stores});
+@@ -171,6 +173,12 @@ static void testModes()
+         CHECK(p.votes.size() == 1 && p.votes[0].first == scanoutKbps(kModes[b]) && p.votes[0].second == (faster ? 0 : p.stores));
+       }
+
++  Lit late(0);
++  late.alwaysLate = true;
++  CHECK(timing::change(late, kCtl, kModes[0], kModes[1]));
++  CHECK(!late.stores && !late.masked && late.scans(kModes[0]));
++  CHECK(late.nowUs() <= timing::kLatchUs + late.period() / 1000);
++  CHECK(late.votes.size() == 2 && late.votes.back().first == scanoutKbps(kModes[0]));
+   Lit refused(0);
+   refused.granted = false;
+   CHECK(timing::change(refused, kCtl, kModes[0], kModes[1]) && !refused.stores);

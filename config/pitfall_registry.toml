@@ -2641,3 +2641,33 @@ guards = [
   "tests/installer_assembly_smoke.py::test_native_lock_keyboard_before_center_setup",
   "test_on_device_installer.py::test_installer_release_identity",
 ]
+
+[[pitfalls]]
+id = 188
+workspace_ids = []
+severity = "P1"
+subsystem = "android_boot_switch"
+enforcement = "automated_guard"
+summary = "A direct restart from macOS can stall at the Android boot screen. Power off for Android and restart for other targets. Confirm before writing the one-shot selection and restore the previous choice if the power request fails or is cancelled."
+guards = [
+  "tools/EldenStatus/test_boot_switch.sh::token:testBootSwitchFlow()",
+  "tools/EldenStatus/EldenStatus.swift::token:bootSwitchFlow.select(target, response: response)",
+  "patches/v1.1.0-elden/08-build-tools-and-signing.patch::token:target == STAGE0_ID_ANDROID ? \"-h\" : \"-r\"",
+  "test_toolkit_setup_and_blackbox.py::test_docs_cover_blackbox_and_chinese_multiboot_guide",
+]
+
+[[pitfalls]]
+id = 189
+workspace_ids = []
+severity = "P0"
+subsystem = "powerkey_watchdog"
+enforcement = "automated_guard"
+summary = "A stalled pstore writer can trap the CPU guard with interrupts masked. Bound contention and persist the reset cause before diagnostics. Bound refresh retries and console queries, and honor the original sleep deadline after delayed publication."
+guards = [
+  "test_verify_release.py::test_watchdog_cause_precedes_console_output",
+  "test_prebuilt_and_macos_assembly.py::test_v11_release_checks_menu_mirror_and_pen",
+  "scripts/run_upstream_host_tests.sh::suite:policy_host",
+  "scripts/run_upstream_host_tests.sh::suite:dpu_refresh_host",
+  "tools/EldenPowerKeySleep/test_powerkey_bridge.sh::token:stalled configd",
+  "test_toolkit_setup_and_blackbox.py::test_blackbox_wake_handoff_log_window",
+]

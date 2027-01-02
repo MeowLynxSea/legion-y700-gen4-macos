@@ -3,6 +3,8 @@
 // Writes one-shot Stage 0 requests ("android" | "linux" | "menu" | "fastboot" | "none")
 // directly to PMIC SDAM2 through ErhaiBootMailbox (console user privilege, no sudo required).
 
+import AppKit
+import Carbon
 import Foundation
 import IOKit
 
@@ -13,6 +15,27 @@ enum BootSwitchTarget: String, CaseIterable, Equatable {
     case menu = "menu"
     case fastboot = "fastboot"
     case none = "none"
+
+    // The launcher can start Android after a power cycle. A direct restart
+    // from a running macOS session can hang at the Android boot animation.
+    fileprivate var powerEvent: AEEventID {
+        self == .android ? AEEventID(kAEShutDown) : AEEventID(kAERestart)
+    }
+
+    var powerTitle: String { self == .android ? "关机" : "重启" }
+
+    @MainActor
+    func confirmation() -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = self == .android ? "关机后进入 Android？" : "重启进入 \(label)？"
+        alert.informativeText = self == .android
+            ? "请先保存工作。关机完成后，按电源键开机。直接重启可能卡在开机画面。"
+            : "请先保存工作。下次重启将进入 \(descriptionText)。"
+        alert.addButton(withTitle: "立即" + powerTitle)
+        alert.addButton(withTitle: "稍后" + powerTitle)
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        return alert
+    }
 
     var label: String {
         switch self {
@@ -100,6 +123,9 @@ struct BootSwitchState: Equatable {
 
     var summaryNote: String {
         guard available else { return "当前内核未启用多系统切换服务" }
+        if pendingNext == .android {
+            return "请从苹果菜单选择“关机”，关机完成后按电源键开机进入 Android。"
+        }
         if let pending = pendingNext {
             return "下次重启将进入 \(pending.descriptionText)"
         }
@@ -131,6 +157,91 @@ struct BootSwitchState: Equatable {
     }
 }
 
+@MainActor
+final class BootSwitchFlow {
+    enum Failure: Error {
+        case writeFailed, powerFailed, restoreFailed
+    }
+
+    private struct Change {
+        let id = UUID()
+        let target: BootSwitchTarget
+        let previous: BootSwitchTarget
+    }
+
+    private var immediate: Change?
+    private let read: () -> BootSwitchState
+    private let write: (BootSwitchTarget) -> Bool
+
+    init(read: @escaping () -> BootSwitchState = BootSwitchBackend.readState,
+         write: @escaping (BootSwitchTarget) -> Bool = BootSwitchBackend.requestNext) {
+        self.read = read
+        self.write = write
+    }
+
+    func select(_ target: BootSwitchTarget, response: NSApplication.ModalResponse,
+                send: (AEEventID) async throws -> Void) async throws {
+        guard response == .alertFirstButtonReturn || response == .alertSecondButtonReturn else { return }
+        let state = read()
+        guard state.canRequest(target) else { throw Failure.writeFailed }
+        let pending = state.pendingNext ?? .none
+        // A second power request can replace one still waiting on an app's save dialog.
+        // Keep the original choice only while the mailbox still holds our target.
+        var previous = pending
+        if let immediate, immediate.target == pending { previous = immediate.previous }
+        if pending != target && !write(target) { throw Failure.writeFailed }
+        // The driver has committed the choice even if the registry read fails.
+        let change = Change(target: target, previous: previous)
+        immediate = change
+        if pending != target {
+            let result = read()
+            guard result.available else {
+                try cancelPowerRequest()
+                throw Failure.writeFailed
+            }
+            guard result.pendingNext == target else {
+                immediate = nil
+                throw Failure.writeFailed
+            }
+        }
+        guard response == .alertFirstButtonReturn else {
+            immediate = nil
+            return
+        }
+        do {
+            try await send(target.powerEvent)
+        } catch {
+            guard immediate?.id == change.id else { return }
+            try cancelPowerRequest()
+            if (error as NSError).code != userCanceledErr { throw Failure.powerFailed }
+        }
+    }
+
+    func cancelPowerRequest() throws {
+        guard let change = immediate else { return }
+        // Keep a previously scheduled boot or a newer selection made by another client.
+        if change.target != change.previous {
+            let state = read()
+            guard state.available else { throw Failure.restoreFailed }
+            if state.pendingNext == change.target && !writeAndVerify(change.previous) {
+                throw Failure.restoreFailed
+            }
+        }
+        immediate = nil
+    }
+
+    private func writeAndVerify(_ target: BootSwitchTarget) -> Bool {
+        guard write(target) else { return false }
+        let state = read()
+        return state.available && (state.pendingNext ?? .none) == target
+    }
+
+    func clear() throws {
+        guard writeAndVerify(.none) else { throw Failure.writeFailed }
+        immediate = nil
+    }
+}
+
 enum BootSwitchBackend {
     static let serviceClass = "ErhaiBootMailbox"
 
@@ -147,7 +258,6 @@ enum BootSwitchBackend {
         return BootSwitchState.from(properties: dict)
     }
 
-    @discardableResult
     static func requestNext(_ target: BootSwitchTarget) -> Bool {
         guard let matching = IOServiceMatching(serviceClass) else { return false }
         let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)

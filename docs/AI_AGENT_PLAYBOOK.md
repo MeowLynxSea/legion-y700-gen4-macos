@@ -221,10 +221,9 @@ bash tools/install_elden_toolkit.sh --install all --autostart
    - 正确顺序：**先在桌面确认 `EldenKeyboard` 正常弹出打字，再打开 `EldenUnlock.app` 设好触控 PIN/图案并启用自绘锁屏**（开启后系统会自动抑制 LoginWindow 的无障碍键盘）；仅在已启用 `EldenUnlock`（或用户明确关闭锁屏密码 / 仅外接实体键盘）的前提下，才关闭桌面侧的原生无障碍键盘——注意 `virtualKeyboardOnOff` 属**当前登录用户域** `com.apple.universalaccess`（勿在 root 串口误写到 `/var/root`），且必须**先 `pkill -9 -x "Assistive Control"`（`SIGKILL`，Pitfall #16）再写 `false`**，避免进程在 `SIGTERM` 退出时回写 `1`。
 
 ### 5.3 首次切回 Android 对齐缩容分区（仅含 Android 的双/三系统需要）
-1. 在顶部 `EldenStatus` 菜单栏选择切回 Android 并重启，或在终端/SSH 执行（`boot-switch` 仅设置下次启动目标，**必须随后执行 `sudo reboot` 重启**）：
+1. 在 macOS 菜单栏打开 EldenCenter →「切换系统」→ Android →「立即关机」。关机完成后按电源键开机。使用终端或 SSH 时，先执行以下命令预约 Android，再正常关机并按电源键开机。旧版工具省略 `--no-reboot` 会直接重启，可能卡在开机画面。
    ```bash
-   sudo /usr/local/bin/boot-switch next android
-   sudo reboot
+   sudo /usr/local/bin/boot-switch next android --no-reboot
    ```
    > `boot-switch` 支持目标：`macos` / `linux` / `android` / `menu` / `fastboot`（不支持直接跳 `recovery`）。
 2. 仅首次缩容后 Android Recovery 明确要求初始化数据时，核实备份、机型和用户清除数据的授权，再按对应系统的恢复流程处理（注意：不同 ZUXOS/Android 版本的原厂 Recovery 执行恢复出厂设置时，除 `/data`（`sda16`）外还可能同时格式化 `/metadata`（`sda13`），详见 [Issue #87 / TROUBLESHOOTING.md §7.6.1](TROUBLESHOOTING.md#android-recovery-via-fastboot)，但不会动到 LUN0 分区表及 `sda17..sda19` 的 macOS）。若切回安卓卡在拯救者开机动画、且插线时 VBUS 导致手按组合键失败：

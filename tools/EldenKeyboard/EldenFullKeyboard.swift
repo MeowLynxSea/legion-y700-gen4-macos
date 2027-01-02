@@ -2534,6 +2534,7 @@ private extension FullKeyboardCanvasView {
             }
             return full
         case .touch, .split:
+            let numberRows: [[KeyDef]] = model.prefs.numberRow ? [Array(base[1][1...10])] : []
             if !model.prefs.split && model.prefs.effectiveTouchStyle == .phone {
                 let touchComma = KeyDef("comma", ",", shift: "<", hold: HoldKey("?", kVK_ANSI_Slash, .maskShift),
                                         action: .vk(CGKeyCode(kVK_ANSI_Comma)))
@@ -2582,11 +2583,12 @@ private extension FullKeyboardCanvasView {
                 let chinLeft = model.prefs.enabledLeftChinIDs.compactMap { chinKey("chin-l", $0) }
                 let chinRight = model.prefs.enabledRightChinIDs.compactMap { chinKey("chin-r", $0) }
                 let chinRow = chinLeft + chinRight
-                return (model.prefs.numberRow ? [Array(base[1][1...10])] : []) + [
+                let letters: [[KeyDef]] = [
                     Array(base[2][1...10]), Array(base[3][1...9]),
                     [key("lshift")] + Array(base[4][1...7]) + [key("bs")],
                     [button("123"), button("符号"), touchComma, touchSpace, touchDot, key("ret")],
-                ] + (chinRow.isEmpty ? [] : [chinRow])
+                ]
+                return numberRows + letters + (chinRow.isEmpty ? [] : [chinRow])
             }
             if !model.prefs.split {
                 let shiftKey = KeyDef("lshift", symbol: "shift", activeSymbol: "shift.fill", w: 1.5, action: .modifier(.shift), style: .function)
@@ -2600,12 +2602,13 @@ private extension FullKeyboardCanvasView {
                     KeyDef("表情", "表情", w: 0.9, action: .tool("表情"), style: .function),
                     KeyDef("ret", symbol: "return", w: 1.5, action: .vk(CGKeyCode(kVK_Return)), style: .accent),
                 ]
-                return (model.prefs.numberRow ? [Array(base[1][1...10])] : []) + [
+                let letters: [[KeyDef]] = [
                     Array(base[2][1...10]),
                     Array(base[3][1...9]),
                     [shiftKey] + Array(base[4][1...7]) + [bsKey],
                     bottomRow,
                 ]
+                return numberRows + letters
             }
             if model.usesIPadSplit {
                 let splitSpace = KeyDef("space", "空格", w: 2.15, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true)
@@ -2625,7 +2628,7 @@ private extension FullKeyboardCanvasView {
                     [splitShift] + Array(base[4][1...7]) + [splitComma, splitDot, splitBackspace],
                     [splitNum, splitSym, splitSpace, splitSpace, splitGlobe, splitEnter],
                 ]
-                return (model.prefs.numberRow ? [Array(base[1][1...10])] : []) + letters
+                return numberRows + letters
             }
             let space = KeyDef("space", "空格", w: 2.0, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true)
             let shift = KeyDef("lshift", symbol: "shift", activeSymbol: "shift.fill", w: 1.0, action: .modifier(.shift), style: .function)
@@ -2641,7 +2644,7 @@ private extension FullKeyboardCanvasView {
                 bottom,
                 [button("符号"), button("123"), space, space, key("globe"), enter],
             ]
-            return (model.prefs.numberRow ? [Array(base[1][1...10])] : []) + letters
+            return numberRows + letters
         case .nine:
             func pad(_ digit: Int) -> KeyDef {
                 KeyDef("t9-\(digit)", NineKey.groups[digit], sub: String(digit), action: .nineKey(digit))

@@ -11551,6 +11551,91 @@ index 5795c97..dcc39c8 100644
      shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", unixnu_lib / "Checkpoint.h")
  
      rt_dir = board / "RtPropertiesLib"
+diff --git a/tools/boot-switch/boot-switch.c b/tools/boot-switch/boot-switch.c
+index 0279eb6..e20e477 100644
+--- a/tools/boot-switch/boot-switch.c
++++ b/tools/boot-switch/boot-switch.c
+@@ -56,4 +56,6 @@ static void usage(FILE *out)
+ #ifdef __APPLE__
+     fprintf(out, "usage:\n  boot-switch next <macos|linux|android|menu|fastboot> [--no-reboot]\n"
++                 "  Android: power off, then press the power button. Other targets: restart.\n"
++                 "  --no-reboot: only set the next target.\n"
+                  "  boot-switch clear-attempts\n"
+                  "The USB debug channel is set in the boot menu on the ESP: from Ubuntu (boot-switch debug) or at installation.\n");
+@@ -618,5 +620,14 @@ static int trigger_os_reboot(void)
+ #ifdef __APPLE__
+
+-static int macos_kext_op(const char *key, CFTypeRef val)
++static int macos_power_action(unsigned target)
++{
++    if (target == STAGE0_ID_ANDROID)
++        fprintf(stderr, "boot-switch: press the power button after shutdown to enter Android.\n");
++    sync();
++    char *args[] = { "/sbin/shutdown", target == STAGE0_ID_ANDROID ? "-h" : "-r", "now", NULL };
++    return run_argv(args);
++}
++
++static int macos_kext_op(const char *key, CFTypeRef val, unsigned power_target)
+ {
+     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBootMailbox"));
+@@ -629,21 +640,28 @@ static int macos_kext_op(const char *key, CFTypeRef val)
+         kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+     CFDictionarySetValue(d, k, val);
++    CFTypeRef previous = power_target == STAGE0_ID_NONE ? NULL :
++        IORegistryEntryCreateCFProperty(s, CFSTR("pending-next"), kCFAllocatorDefault, 0);
+     kern_return_t kr = IORegistryEntrySetCFProperties(s, d);
+-    CFRelease(d);
+-    CFRelease(k);
+-    IOObjectRelease(s);
++    int rc = -1;
+     if (kr != KERN_SUCCESS) {
+         fprintf(stderr, "boot-switch: ErhaiBootMailbox refused '%s': 0x%x%s\n",
+                 key, kr, kr == kIOReturnNotPrivileged ? " (run as root / sudo)" : "");
+-        return -1;
++    } else if (power_target == STAGE0_ID_NONE || macos_power_action(power_target) == 0) {
++        rc = 0;
++    } else {
++        fprintf(stderr, "boot-switch: system power request failed\n");
++        CFTypeRef current = IORegistryEntryCreateCFProperty(s, CFSTR("pending-next"), kCFAllocatorDefault, 0);
++        if (current && CFEqual(current, val)) {
++            CFDictionarySetValue(d, k, previous ? previous : CFSTR("none"));
++            if (IORegistryEntrySetCFProperties(s, d) != KERN_SUCCESS)
++                fprintf(stderr, "boot-switch: could not restore the previous boot target\n");
++        }
++        if (current) CFRelease(current);
+     }
+-    return 0;
+-}
+-
+-static int trigger_os_reboot(void)
+-{
+-    sync();
+-    char *args[] = { "/sbin/shutdown", "-r", "now", NULL };
+-    return run_argv(args);
++    if (previous) CFRelease(previous);
++    CFRelease(d);
++    CFRelease(k);
++    IOObjectRelease(s);
++    return rc;
+ }
+
+@@ -719,7 +737,7 @@ int main(int argc, char **argv)
+ #elif defined(__APPLE__)
+         CFStringRef v = CFStringCreateWithCString(kCFAllocatorDefault, canonical, kCFStringEncodingUTF8);
+-        int rc = macos_kext_op("request-next", v);
++        int rc = macos_kext_op("request-next", v, opts.no_reboot ? STAGE0_ID_NONE : target_id);
+         CFRelease(v);
+-        return (rc == 0 && (opts.no_reboot || trigger_os_reboot() == 0)) ? 0 : 1;
++        return rc == 0 ? 0 : 1;
+ #endif
+     }
+@@ -735,5 +753,5 @@ int main(int argc, char **argv)
+     return linux_guard_clear(opts.nvram_file) == 0 ? 0 : 1;
+ #elif defined(__APPLE__)
+-    return macos_kext_op("clear-attempts", kCFBooleanTrue) == 0 ? 0 : 1;
++    return macos_kext_op("clear-attempts", kCFBooleanTrue, STAGE0_ID_NONE) == 0 ? 0 : 1;
+ #endif
+ }
 diff --git a/tools/build b/tools/build
 index bb79a6b..070e7e8 100755
 --- a/tools/build
@@ -12935,3 +13020,86 @@ index a95a804..84a3292 100644
                'firmware-version': loader}
      if any(len(v.encode()) >= 128 for v in values.values()):
          raise ValueError('Firmware identity exceeds the XNU 128-byte buffer')
+diff --git a/kernel/patches/xnu-12377.121.6/local/arm64-bound-elden-console-wait.patch b/kernel/patches/xnu-12377.121.6/local/arm64-bound-elden-console-wait.patch
+new file mode 100644
+index 00000000..3ea8acc6
+--- /dev/null
++++ b/kernel/patches/xnu-12377.121.6/local/arm64-bound-elden-console-wait.patch
+@@ -0,0 +1,61 @@
++From: Codex <codex@localhost>
++Date: Sat, 2 Jan 2027 16:25:00 +0800
++Subject: [PATCH] arm64: bound pstore contention and record the guard cause first
++
++A CPU stalled in the console mirror can strand every other writer with
++interrupts masked, including the guard reporting that CPU. Persist the
++reason before diagnostics and never wait indefinitely for the writer.
++
++diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
++--- a/osfmk/arm64/machine_routines.c
+++++ b/osfmk/arm64/machine_routines.c
++@@ -2090,7 +2090,7 @@
++ 	if (sm8750_reboot_ns != 0 && !sm8750_guard_silent && now - sm8750_reboot_ns > (uint64_t)sm8750_reboot_grace_s * NSEC_PER_SEC) {
++ 		sm8750_guard_silent = true;
+++		erhai_reset_cause_set(ERHAI_RESET_GUARD_HALT);
++ 		printf("erhai-boot-guard: reboot(2) began %llu s ago and has not ended: PSCI %s now; no more pings\n",
++ 		    (now - sm8750_reboot_ns) / NSEC_PER_SEC, sm8750_reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
++-		erhai_reset_cause_set(ERHAI_RESET_GUARD_HALT);
++ 		delay(200000);
++ 		(void)sm8750_psci_call(sm8750_reboot_halt ? SM8750_PSCI_SYSTEM_OFF : SM8750_PSCI_SYSTEM_RESET);
++@@ -2102,6 +2102,8 @@
++ 			sm8750_guard_stuck = stuck;
++ 			sm8750_guard_silent = true;
+++			erhai_reset_cause_set(ERHAI_RESET_GUARD_CPU);
++ 			printf("erhai-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI reset "
++-			    "into %s\n", stuck, SM8750_GUARD_QUIET_TICKS, into);
+++			    "into %s (SDAM cause %#x)\n", stuck, SM8750_GUARD_QUIET_TICKS, into,
+++			    os_atomic_load(&erhai_reset_cause_now, relaxed));
++ 			uint32_t quiet = 0;
++ 			for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++@@ -2109,5 +2111,4 @@
++ 			}
++ 			sm8750_stuck_dump("erhai-boot-guard", quiet, false);
++-			erhai_reset_cause_set(ERHAI_RESET_GUARD_CPU);
++ 			delay(200000);
++ 			sm8750_psci_reset();
++@@ -2124,8 +2125,8 @@
++ 		sm8750_guard_state = SM8750_GUARD_FAILED;
++ 		sm8750_guard_silent = true;
+++		erhai_reset_cause_set(ERHAI_RESET_GUARD);
++ 		printf("erhai-boot-guard: not healthy after %u s (no exec of %s yet): PSCI reset into %s\n", sm8750_guard_secs,
++ 		    sm8750_guard_exec_name, into);
++ 		sm8750_guard_log();
++-		erhai_reset_cause_set(ERHAI_RESET_GUARD);
++ 		delay(200000);
++ 		sm8750_psci_reset();
++diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
++--- a/osfmk/console/serial_console.c
+++++ b/osfmk/console/serial_console.c
++@@ -582,7 +582,9 @@
++ 	}
++ 	boolean_t irq = ml_set_interrupts_enabled(FALSE);
+++	/* A stopped writer must not strand the other CPUs with IRQs masked.
+++	 * Retry short contention, then drop only this mirror write. */
+++	unsigned attempts = 0;
++ 	while (!os_atomic_cmpxchg(&console_pstore_busy, false, true, acquire)) {
++-		/* A debugger can have stopped the CPU holding the writer lock. */
++-		if (debug_mode_active() || panic_active()) {
+++		if (++attempts == 1024 || debug_mode_active() || panic_active()) {
++ 			ml_set_interrupts_enabled(irq);
++ 			return;
+diff --git a/kernel/patches/xnu-12377.121.6/local/arm64-bound-elden-console-wait.patch.license b/kernel/patches/xnu-12377.121.6/local/arm64-bound-elden-console-wait.patch.license
+new file mode 100644
+index 00000000..050b03ce
+--- /dev/null
++++ b/kernel/patches/xnu-12377.121.6/local/arm64-bound-elden-console-wait.patch.license
+@@ -0,0 +1 @@
++SPDX-License-Identifier: APSL-2.0
+diff --git a/kernel/patches/xnu-12377.121.6/series b/kernel/patches/xnu-12377.121.6/series
+index fb9db9fe..56db7794 100644
+--- a/kernel/patches/xnu-12377.121.6/series
++++ b/kernel/patches/xnu-12377.121.6/series
+@@ -190,3 +190,4 @@ local/arm64-say-who-reset-the-tablet-from-the-PMIC-s-own-log.patch
+ local/sysctl-tell-text-recognition-that-this-is-a-virtual-machine.patch
+ local/arm64-wake-when-a-key-of-the-keyboard-cover-is-pressed.patch
+ local/arm64-start-the-CPUs-one-at-a-time.patch
++local/arm64-bound-elden-console-wait.patch

@@ -24,6 +24,7 @@ cat > "$tmp/test_bridge.c" <<'EOF'
 #include <CoreGraphics/CoreGraphics.h>
 #include <dlfcn.h>
 #include <IOKit/IOKitLib.h>
+#include <dispatch/dispatch.h>
 
 static char gTmpDir[512];
 static char gCtlPath[600];
@@ -55,8 +56,11 @@ static struct {
   int deferCapMs;
   int protocol;
   uint64_t kernelExpiresAt;
+  uint64_t deliveryLag;
+  uint64_t sleptMs;
   int forcedSleep;
   uint64_t ctlDuration;
+  uint64_t ctlTimeout;
   bool ctlNative;
   bool missingOffConsole;
   int nativeSwitches;
@@ -80,6 +84,7 @@ static struct {
 } M;
 
 static uint64_t now_ms(void) { return M.clockMs; }
+static uint64_t uptime_ms(void) { return M.clockMs - M.sleptMs; }
 
 static void write_text(const char *path, const char *s) {
   FILE *f = fopen(path, "w");
@@ -177,12 +182,22 @@ static bool read_u64_prop(io_service_t svc, CFStringRef key, uint64_t *out) {
     *out = M.pendingSeq;
     return true;
   }
+  if (CFEqual(key, CFSTR("sm8750-policy-power-sleep-deadline-ms")) && M.deliveryLag) {
+    *out = M.kernelExpiresAt - M.sleptMs;
+    return true;
+  }
   return false;
 }
 
-static bool is_console_at_loginwindow(uid_t *outDesktopUid) {
-  if (outDesktopUid) *outDesktopUid = M.consoleAtLogin ? 0 : M.desktopUid;
-  return M.consoleAtLogin;
+static dispatch_semaphore_t configdBlocked;
+static dispatch_semaphore_t configdReturned;
+static uid_t query_console_uid(void) {
+  if (configdBlocked) {
+    dispatch_semaphore_wait(configdBlocked, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    dispatch_semaphore_signal(configdReturned);
+    return 0;
+  }
+  return M.consoleAtLogin ? 0 : M.desktopUid;
 }
 
 static int unlock_authdb_status(void) { return M.authdbOn; }
@@ -194,11 +209,16 @@ static int spawn_bounded(char *const argv[], uint64_t timeoutMs) {
   assert(strcmp(argv[2], "501") == 0 && strcmp(argv[5], "#501") == 0);
   M.ctlNative = strcmp(argv[7], "lock-native") == 0;
   M.ctlCalls++;
+  M.ctlTimeout = timeoutMs;
+  uint64_t allowed = M.ctlNative ? 8500 : 3600;
+  if (M.pendingSeq && M.clockMs + allowed > M.kernelExpiresAt - 800)
+    allowed = M.kernelExpiresAt - 800 - M.clockMs;
+  assert(timeoutMs && timeoutMs == allowed);
   if (M.ctlNative) {
-    assert(strcmp(argv[6], gBridgePath) == 0 && timeoutMs == 8500);
+    assert(strcmp(argv[6], gBridgePath) == 0);
     return lock_native_session();
   }
-  assert(strcmp(argv[6], gCtlPath) == 0 && timeoutMs == 3600);
+  assert(strcmp(argv[6], gCtlPath) == 0);
   if (M.ctlDuration) sleep_us((useconds_t)(M.ctlDuration * 1000));
   return M.ctlReturn;
 }
@@ -288,7 +308,7 @@ static void reset_env(uint64_t tStart) {
 
 static void run_power_worker(uint64_t seq) {
   M.pendingSeq = seq;
-  if (M.deferMs) M.kernelExpiresAt = M.clockMs + M.deferMs;
+  if (M.deferMs) M.kernelExpiresAt = M.clockMs + M.deferMs - M.deliveryLag;
   __atomic_store_n(&gLatestPowerSeq, seq, __ATOMIC_RELEASE);
   PowerSleepTask *task = (PowerSleepTask *)calloc(1, sizeof(PowerSleepTask));
   task->svc = IO_OBJECT_NULL;
@@ -429,6 +449,18 @@ static void tick_next_press(uint64_t now) {
   write_text(gAckPath, "OFFCONSOLE 17\n");
   write_text(gFusPath, "IDLE 170300 169900\n");
   if (now >= 170600) set_phase("SHOWN", 170600);
+}
+
+static void tick_delayed_handoff(uint64_t now) {
+  if (now < 301500) {
+    write_text(gAckPath, "PRELOCK 5 QUICK\n");
+    set_fus("PENDING", 300020);
+    return;
+  }
+  M.consoleAtLogin = M.consoleUidRoot = true;
+  write_text(gAckPath, "OFFCONSOLE 5 QUICK\n");
+  write_text(gFusPath, "IDLE 301500 300020\n");
+  set_phase("SHOWN", 301500);
 }
 
 static void run_regressions(void) {
@@ -614,6 +646,66 @@ static void run_regressions(void) {
   assert(!M.nativeSwitches && !M.ackCount && !M.displaySleepCount && M.cancelCount == 1);
   close(gate);
   printf("PASS [25] native fallback cannot overtake the Aqua switch gate\n");
+
+  reset_env(260000);
+  M.deliveryLag = 5364;
+  M.sleptMs = 60000;
+  M.consoleAtLogin = M.consoleUidRoot = true;
+  set_phase("SHOWN", 259000);
+  gLoginQuick = true;
+  run_power_worker(26);
+  assert(M.ackCount == 1 && !M.displaySleepCount && M.clockMs < 260100);
+  printf("PASS [26] delayed delivery after suspend cannot restart QuickWake\n");
+
+  reset_env(270000);
+  M.deliveryLag = 5364;
+  M.sleptMs = 60000;
+  M.keyMode = 1;
+  M.consoleAtLogin = M.consoleUidRoot = true;
+  set_phase("INVOKE", 269900);
+  run_power_worker(27);
+  assert(M.cancelCount == 1 && !M.ackCount && !M.displaySleepCount);
+  assert(M.clockMs >= 273836 && M.clockMs < 273900);
+  printf("PASS [27] delayed INVOKE cancels before the kernel deadline\n");
+
+  reset_env(280000);
+  M.deliveryLag = 9300;
+  run_power_worker(28);
+  assert(M.cancelCount == 1 && !M.notifyPrelockCount && !M.ctlCalls && !M.ackCount);
+  printf("PASS [28] expired delivery cannot start FUS\n");
+
+  reset_env(290000);
+  configdBlocked = dispatch_semaphore_create(0);
+  configdReturned = dispatch_semaphore_create(0);
+  run_power_worker(29);
+  assert(M.cancelCount == 1 && !M.notifyPrelockCount && !M.ackCount && !M.displaySleepCount);
+  dispatch_semaphore_signal(configdBlocked);
+  assert(!dispatch_semaphore_wait(configdReturned, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)));
+  dispatch_release(configdReturned);
+  dispatch_release(configdBlocked);
+  configdBlocked = NULL;
+  assert(console_uid() == M.desktopUid);
+  printf("PASS [29] stalled configd cancels without inferring loginwindow\n");
+
+  reset_env(300000);
+  M.deliveryLag = 5364;
+  M.sleptMs = 60000;
+  M.keyMode = 1;
+  M.onTick = tick_delayed_handoff;
+  run_power_worker(5);
+  assert(M.ackCount == 1 && M.lastAckSeq == 5 && !M.displaySleepCount && !M.ctlCalls);
+  display_event(5);
+  assert(M.displaySleepCount == 1 && M.firstBlankMs >= 301950 && M.firstBlankMs < 303836);
+  printf("PASS [30] seq 5 late delivery with OFFCONSOLE QUICK blanks once after this SHOWN\n");
+
+  reset_env(310000);
+  M.deliveryLag = 5364;
+  M.keyMode = 1;
+  M.ctlDuration = 3536;
+  run_power_worker(31);
+  assert(M.ctlCalls == 1 && M.ctlTimeout == 3536);
+  assert(M.cancelCount == 1 && !M.ackCount && !M.displaySleepCount && M.clockMs == 313836);
+  printf("PASS [31] delayed fallback helper only gets the remaining lock budget\n");
 }
 
 int main(int argc, char **argv) {

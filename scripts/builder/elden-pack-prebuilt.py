@@ -742,10 +742,15 @@ DRIVER_MARKERS_V11 = (
 def check_driver_objects(modules, read_object, *, require_v11: bool = False) -> list[str]:
     issues = []
     markers = DRIVER_MARKERS + DRIVER_MARKERS_V11 if require_v11 else DRIVER_MARKERS
-    for module, name, marker, feature in markers:
-        if module not in modules:
-            continue
-        path = f"native-kexts/{module}/{name}"
+    checks = [(f"native-kexts/{module}/{name}", marker, feature, module)
+              for module, name, marker, feature in markers if module in modules]
+    if require_v11 and "Sm8750Policy" in modules:
+        checks.extend([
+            ("builder/out/k27/kernel.macho", b"SDAM cause %#x", "bounded console watchdog fix", "XNU"),
+            ("native-kexts/Sm8750Policy/Sm8750Policy.o", b"sm8750-policy-power-sleep-deadline-ms",
+             "power-key deadline", "Sm8750Policy"),
+        ])
+    for path, marker, feature, module in checks:
         try:
             data = read_object(path)
         except FileNotFoundError:

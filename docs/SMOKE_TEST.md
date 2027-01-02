@@ -96,8 +96,8 @@ Real-device checklist for Lenovo Legion Y700 Gen 4 (`TB322FC`). Mark each item a
 
 本节只在已初始化的双系统或三系统设备上测试。不要为了日常发版重新缩容或格式化 Android。
 
-- [ ] **macOS → Android → macOS**：从菜单栏「多系统切换」选择 Android，进入原厂 Android 桌面，没有 CrashDump；在 Android 中重启，从启动菜单选择 macOS，能正常回到 macOS。（#85、#115、#122、#145）
-- [ ] **取消切换**：选择切换到 Android 后点「取消切换」，重启仍按原设置进入系统。
+- [ ] **macOS → Android → macOS**　在菜单栏「切换系统」选择 Android，点「立即关机」。关机完成后按电源键开机，确认直接进入 Android 桌面。再从 Android 重启，在启动菜单选择 macOS，确认正常回到桌面。（#85、#115、#122、#145、#188）
+- [ ] **取消切换**　先预约启动菜单，再选 Android 并点「取消」，确认原预约仍在。选 Android →「稍后关机」，再点「取消切换」，确认预约已清空。另测一次在应用保存窗口取消关机，检查原预约已恢复。
 - [ ] **Android Recovery**：仅在引导链有改动时测试：在 macOS 执行 `sudo /usr/local/bin/boot-switch next fastboot && sudo reboot`，于 Fastboot 选择 **Recovery mode**，能正常显示原厂 Recovery，不会被弹回启动菜单；退出 Recovery 时选择重启，不执行清除数据。（#156）
 - [ ] **共享分区**：如有 `shared_data`，在 macOS 写入一个文件，切到 Android 能打开；Android 修改后切回 macOS 能看到修改。（#115、#144）
 - [ ] **Linux（三系统）**：切换到 Linux 并连续重启 Linux 3 次，每次自动进入 Linux，没有触发启动保护暂停；再切回 macOS。（#130）

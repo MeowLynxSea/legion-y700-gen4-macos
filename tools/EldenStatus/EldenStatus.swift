@@ -1983,6 +1983,7 @@ final class StatusPopoverController: NSViewController {
     private let bootSwitchNote = Theme.label("", size: 12, color: .secondaryLabelColor)
     private let bootSwitchCancelBtn = NSButton(title: "取消切换", target: nil, action: nil)
     private var bootSwitchState = BootSwitchState.unavailable
+    private let bootSwitchFlow = BootSwitchFlow()
 
     // Subpage: Appearance & Updates
     private let barPreviewLabel = Theme.label("")
@@ -3125,6 +3126,10 @@ final class StatusPopoverController: NSViewController {
     // MARK: - Subpage 4: Boot Switch
 
     private func makeBootSwitchPage() -> NSStackView {
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(bootPowerCancelled(_:)),
+            name: .init("com.apple.logoutCancelled"), object: nil
+        )
         bootSwitchCancelBtn.target = self
         bootSwitchCancelBtn.action = #selector(cancelPendingBootSwitch)
         bootSwitchCancelBtn.bezelStyle = .rounded
@@ -3135,7 +3140,7 @@ final class StatusPopoverController: NSViewController {
         bootSwitchAndroidTile.target = self
         bootSwitchAndroidTile.action = #selector(switchBootTarget(_:))
         bootSwitchAndroidTile.tag = 1
-        bootSwitchAndroidTile.toolTip = "下次重启进入当前安装的 Android"
+        bootSwitchAndroidTile.toolTip = "关机后按电源键开机进入 Android"
 
         bootSwitchLinuxTile.target = self
         bootSwitchLinuxTile.action = #selector(switchBootTarget(_:))
@@ -3154,7 +3159,7 @@ final class StatusPopoverController: NSViewController {
         let card = PanelSection(rows: [tileRow, makeHairlineDivider(), bootSwitchNote], spacing: 8)
         return makePageStack([
             makeSubpageHeader("切换系统", trailing: bootSwitchCancelBtn),
-            makeSectionSubheader("下次重启进入", trailing: Theme.label("单次生效，不改默认系统", size: 11, color: .tertiaryLabelColor)),
+            makeSectionSubheader("下次启动进入", trailing: Theme.label("单次生效，不改默认系统", size: 11, color: .tertiaryLabelColor)),
             card
         ], spacing: 6)
     }
@@ -3383,18 +3388,25 @@ final class StatusPopoverController: NSViewController {
             return
         }
         pluginDetailHeaderLabel.stringValue = panel.spec.title
+        let detailSpec: EldenPluginCardSpec
+        if let nested = panel.spec.spec, !nested.items.isEmpty {
+            detailSpec = nested
+        } else {
+            let fallbackTitle = (panel.spec.subtitle?.isEmpty == false) ? panel.spec.subtitle! : panel.spec.title
+            detailSpec = EldenPluginCardSpec(
+                title: fallbackTitle,
+                symbol: panel.spec.symbol,
+                placement: "plugins_page",
+                items: panel.spec.items ?? panel.spec.spec?.items ?? []
+            )
+        }
         let pseudoCard = PluginSupervisor.RenderedPluginCard(
             pluginId: panel.pluginId,
             pluginName: panel.pluginName,
-            spec: EldenPluginCardSpec(
-                title: panel.spec.subtitle ?? panel.spec.title,
-                symbol: panel.spec.symbol,
-                placement: "plugins_page",
-                items: panel.spec.items ?? []
-            ),
+            spec: detailSpec,
             degradedNote: panel.degradedNote
         )
-        let cardView = buildDeclarativePluginCard(pseudoCard)
+        let cardView = buildDeclarativePluginCard(pseudoCard, maxItems: PluginSupervisor.maxPanelItems)
         pluginDetailContentStack.addArrangedSubview(cardView)
         cardView.widthAnchor.constraint(equalTo: pluginDetailContentStack.widthAnchor).isActive = true
     }
@@ -3558,7 +3570,10 @@ final class StatusPopoverController: NSViewController {
         }
     }
 
-    private func buildDeclarativePluginCard(_ card: PluginSupervisor.RenderedPluginCard) -> PanelSection {
+    private func buildDeclarativePluginCard(
+        _ card: PluginSupervisor.RenderedPluginCard,
+        maxItems: Int = PluginSupervisor.maxCardItems
+    ) -> PanelSection {
         let headerIcon = Theme.icon(card.spec.symbol ?? "puzzlepiece.extension", size: 13)
         headerIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
         let titleLbl = Theme.label(card.spec.title, size: 12.5, weight: .semibold, color: .secondaryLabelColor)
@@ -3570,7 +3585,7 @@ final class StatusPopoverController: NSViewController {
             rows.append(warn)
         }
 
-        for item in card.spec.items.prefix(12) {
+        for item in card.spec.items.prefix(maxItems) {
             let iconName = item.symbol ?? "circle.fill"
             switch item.kind {
             case "metric":
@@ -3672,10 +3687,31 @@ final class StatusPopoverController: NSViewController {
                 rows.append(wrap)
 
             case "grid":
-                let btns = Array((item.gridButtons ?? []).prefix(8))
+                let btns = Array((item.gridButtons ?? []).prefix(PluginSupervisor.maxGridButtons))
+                let gridTitle = item.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let gridSubtitle = item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 var idx = 0
                 let gridStack = NSStackView()
                 gridStack.orientation = .vertical; gridStack.alignment = .leading; gridStack.spacing = 4
+                if !gridTitle.isEmpty {
+                    let headerRow: NSView
+                    if let sym = item.symbol, !sym.isEmpty {
+                        let icon = Theme.icon(sym, size: 13)
+                        icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+                        headerRow = Theme.row([icon, Theme.label(gridTitle, size: 12.5, weight: .medium), Theme.spacer()], spacing: 6)
+                    } else {
+                        headerRow = Theme.label(gridTitle, size: 12.5, weight: .medium)
+                    }
+                    gridStack.addArrangedSubview(headerRow)
+                    headerRow.widthAnchor.constraint(equalTo: gridStack.widthAnchor).isActive = true
+                }
+                if !gridSubtitle.isEmpty {
+                    let subLbl = Theme.label(gridSubtitle, size: 11.5, color: .secondaryLabelColor)
+                    subLbl.maximumNumberOfLines = 2
+                    subLbl.lineBreakMode = .byWordWrapping
+                    gridStack.addArrangedSubview(subLbl)
+                    subLbl.widthAnchor.constraint(equalTo: gridStack.widthAnchor).isActive = true
+                }
                 while idx < btns.count {
                     func makeGridBtn(_ spec: EldenPluginGridButton) -> NSButton {
                         let b = NSButton(title: spec.title, target: self, action: #selector(handlePluginButton(_:)))
@@ -4113,7 +4149,7 @@ final class StatusPopoverController: NSViewController {
         bootSwitchNote.stringValue = state.summaryNote
         bootSwitchNote.textColor = (state.pendingNext != nil) ? .systemOrange : .secondaryLabelColor
         if let pending = state.pendingNext {
-            bootSwitchNavRow.detailText = "下次：\(pending.descriptionText)"
+            bootSwitchNavRow.detailText = pending == .android ? "关机后进入 Android" : "下次：\(pending.descriptionText)"
             bootSwitchNavRow.detailColor = .systemOrange
         } else {
             var targets: [String] = []
@@ -4133,45 +4169,52 @@ final class StatusPopoverController: NSViewController {
         default: return
         }
         guard bootSwitchState.canRequest(target) else { return }
-        let ok = BootSwitchBackend.requestNext(target)
-        updateBootSwitchSection()
-        resizePanel()
-        guard ok else {
-            let err = NSAlert()
-            err.alertStyle = .warning
-            err.messageText = "无法写入多系统切换请求"
-            err.informativeText = "ErhaiBootMailbox 拒绝了本次请求，请确认系统已通过 Stage 0 多系统引导启动。"
-            err.runModal()
-            return
-        }
         dismiss?()
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = "下次重启将进入 \(target.descriptionText)"
-        alert.informativeText = "已写入一次性的启动切换标记。立即重启将打开系统重启确认窗口，未保存的工作不会被强行关闭。"
-        alert.addButton(withTitle: "立即重启")
-        alert.addButton(withTitle: "稍后重启")
-        alert.addButton(withTitle: "取消切换")
-        let resp = alert.runModal()
-        if resp == .alertFirstButtonReturn {
+        let response = target.confirmation().runModal()
+        Task {
             do {
-                try PowerHold.dialog(kAEShowRestartDialog).sendEvent(options: [.noReply], timeout: 2)
+                try await bootSwitchFlow.select(target, response: response) { event in
+                    try await Task.detached {
+                        let reply = try PowerHold.systemEvent(event).sendEvent(options: [.waitForReply], timeout: 120)
+                        let code = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber))?.int32Value ?? 0
+                        if code != noErr { throw NSError(domain: NSOSStatusErrorDomain, code: Int(code)) }
+                    }.value
+                }
             } catch {
-                let fallback = NSAlert(error: error)
-                fallback.messageText = "无法打开系统重启窗口"
-                fallback.informativeText = "切换标记已保留，请通过左上角苹果菜单点击“重新启动”。"
-                fallback.runModal()
+                showBootSwitchError(error)
             }
-        } else if resp == .alertThirdButtonReturn {
-            BootSwitchBackend.requestNext(.none)
             updateBootSwitchSection()
+            resizePanel()
         }
     }
 
+    @objc private func bootPowerCancelled(_ notification: Notification) {
+        do { try bootSwitchFlow.cancelPowerRequest() }
+        catch { showBootSwitchError(error) }
+        updateBootSwitchSection()
+    }
+
     @objc private func cancelPendingBootSwitch() {
-        BootSwitchBackend.requestNext(.none)
+        do { try bootSwitchFlow.clear() }
+        catch { showBootSwitchError(error) }
         updateBootSwitchSection()
         resizePanel()
+    }
+
+    private func showBootSwitchError(_ error: Error) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        switch error {
+        case BootSwitchFlow.Failure.powerFailed:
+            alert.messageText = "系统未能执行电源操作，已撤销本次切换"
+        case BootSwitchFlow.Failure.restoreFailed:
+            alert.messageText = "未能恢复原来的启动选择"
+            alert.informativeText = "请在“切换系统”中检查下次启动的系统。"
+        default:
+            alert.messageText = "未能更新下次启动的系统"
+            alert.informativeText = "请重新打开“切换系统”，确认当前选择后重试。"
+        }
+        alert.runModal()
     }
 
     @objc private func toggleRunning() {
@@ -6671,7 +6714,7 @@ private final class PowerHold: NSObject {
         menu.orderOut(nil)
         let eventID = sender.tag == 1 ? kAEShowRestartDialog : kAEShowShutdownDialog
         do {
-            try Self.dialog(eventID).sendEvent(options:[.noReply],timeout:2)
+            try Self.systemEvent(eventID).sendEvent(options:[.noReply],timeout:2)
         } catch {
             let alert = NSAlert(error:error)
             alert.messageText = "无法打开系统确认窗口"
@@ -6680,9 +6723,9 @@ private final class PowerHold: NSObject {
         }
     }
 
-    // Request only the normal loginwindow confirmation. Never send an immediate
-    // shutdown/restart or a timed power-off, even if the button is held forever.
-    static func dialog(_ eventID: OSType) -> NSAppleEventDescriptor {
+    // The hardware power menu always requests the system confirmation dialog.
+    // Boot switching supplies its own explicit confirmation before asking loginwindow.
+    nonisolated static func systemEvent(_ eventID: OSType) -> NSAppleEventDescriptor {
         var psn = ProcessSerialNumber(highLongOfPSN:0,lowLongOfPSN:UInt32(kSystemProcess))
         let target = NSAppleEventDescriptor(descriptorType:DescType(typeProcessSerialNumber),
             bytes:&psn,length:MemoryLayout<ProcessSerialNumber>.size)

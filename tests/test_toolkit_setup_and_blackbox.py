@@ -915,6 +915,13 @@ launchctl() {
         default = preview()
         self.assertIn("log show --last 10m", default)
         self.assertIn("最近 60 分钟电源键", default)
+        self.assertIn("machdep.erhai_panic_area", default)
+        source = collector.read_text()
+        self.assertIn("sysctl -n machdep.erhai_panic_area", source)
+        predicate = source.split("lock_events='", 1)[1].split("'", 1)[0]
+        for token in ("NativeGopDisplay", "Sm8750Dpu", "Sm8750Gpu", "Sm8750Sleep", "ErhaiButtons",
+                      "powerd", "erhai-boot-guard", "sm8750-stuck:", "s2idle"):
+            self.assertIn(token, predicate)
         explicit = preview("--minutes", "7")
         self.assertIn("log show --last 7m", explicit)
         self.assertIn("最近 7 分钟电源键", explicit)
@@ -1113,7 +1120,7 @@ launchctl() {
             "scripts/prepare_stage2b.py",
             "scripts/elden_multiboot.py stage",
             "scripts/elden_multiboot.py doctor",
-            "boot-switch next android",
+            "boot-switch next android --no-reboot",
             "scripts/restore_android_boot.sh",
         ):
             self.assertIn(tok, mb_zh)

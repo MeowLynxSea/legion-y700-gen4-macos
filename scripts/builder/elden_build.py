@@ -23,6 +23,7 @@ from elden_wizard import upstream
 POLICY_MARKERS = (
     b"sm8750_policy_sleep_protocol",
     b"sm8750-policy-display-sleep-request",
+    b"sm8750-policy-power-sleep-deadline-ms",
     b"sm8750_policy_sleep_cancel",
 )
 
@@ -71,6 +72,8 @@ def check_policy(path: Path) -> None:
     missing = [marker.decode() for marker in POLICY_MARKERS if marker not in data]
     if missing:
         raise SystemExit(f"{path}: missing Sm8750Policy sleep protocol v2: {', '.join(missing)}")
+    if path.suffix.lower() == ".bin" and b"SDAM cause %#x" not in data:
+        raise SystemExit(f"{path}: rebuild XNU with the bounded console watchdog fix")
     if path.suffix == ".cpp" and not re.search(rb"int sysctlSleepProtocol\([^{}]+\)\s*\{\s*int version\s*=\s*2;", data):
         raise SystemExit(f"{path}: expected sysctlSleepProtocol version 2")
 

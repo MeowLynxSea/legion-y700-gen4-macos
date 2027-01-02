@@ -120,6 +120,7 @@ jobs:
           bash tools/EldenPowerKeySleep/build_elden_powerkey_sleep.sh --out "$OUT/EldenPowerKeySleep"
           bash tools/EldenStatus/build_elden_status.sh --out "$OUT/EldenStatus"
           bash tools/EldenStatus/test_lock_manager.sh
+          bash tools/EldenStatus/test_boot_switch.sh
           bash tools/EldenStatus/test_sleep_policy.sh
           bash tools/EldenStatus/test_plugin_system.sh
           bash tools/EldenStatus/test_pad.sh
