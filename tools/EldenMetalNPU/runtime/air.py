@@ -11,7 +11,7 @@ import subprocess
 from . import driver
 
 HERE = Path(__file__).resolve().parent
-COMPILER = "627778903c55a500865a1a6eb077d0a44bb42015fb0b53eb428068b821c418e7"
+COMPILER = "1d717da47b8bac82079a93c33dae57a9a698a272ea6cb8d6f4910ca167976124"
 LLVM = ("BitReader", "ScalarOpts", "TransformUtils", "Analysis", "ProfileData",
         "Core", "Remarks", "BitstreamReader", "BinaryFormat", "TargetParser",
         "Support", "Demangle")
@@ -22,9 +22,7 @@ def stage(root, work):
         raise ValueError("need compiler sources for TurnipMetal " + driver.PIN)
     if work.exists() or work.is_relative_to(root):
         raise ValueError("use a fresh external compiler directory")
-    for name, digest in driver.HEADERS.items():
-        if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
-            raise ValueError("unexpected ABI header " + name)
+    driver.verify_headers(root)
     shutil.copytree(root / "compiler", work / "compiler")
     for name in driver.HEADERS:
         shutil.copyfile(root / name, work / name)

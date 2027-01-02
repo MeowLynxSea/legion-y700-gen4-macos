@@ -1054,7 +1054,7 @@ index 89dd9fd..0f2becd 100644
      std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
                  "refused and unanswered votes, suspend failures, slumber after a failure, displayed frames, idle and resume, "
 diff --git a/pins/turnipmetal.lock.toml b/pins/turnipmetal.lock.toml
-index d510661..430f6da 100644
+index d510661..a43070c 100644
 --- a/pins/turnipmetal.lock.toml
 +++ b/pins/turnipmetal.lock.toml
 @@ -4,4 +4,4 @@
@@ -1062,23 +1062,40 @@ index d510661..430f6da 100644
  [source]
  url = "https://github.com/yzddmr6/TurnipMetal.git"
 -commit = "39d81f482b9b9487c342f113470ca6cd59a47a90"
-+commit = "13d1782c909ceb9c2be45ab45d6e3fd8f5826193"
++commit = "59a4371f7d77ec0a1c6a22aea0a7f6aa04f89cd7"
 diff --git a/tests/host-tests.toml b/tests/host-tests.toml
-index 26e08b3..6a5115f 100644
+index 26e08b3..d1df64a 100644
 --- a/tests/host-tests.toml
 +++ b/tests/host-tests.toml
-@@ -517,12 +517,12 @@ a=drivers/soc/gpu/Sm8750Gpu/adreno830
+@@ -517,12 +517,19 @@ a=drivers/soc/gpu/Sm8750Gpu/adreno830
  pm4=drivers/soc/gpu/Sm8750Gpu/kits/AdrenoPM4
  mkdir -p "$OUT/host/IOKit" "$OUT/host/libkern/c++" "$OUT/obj"
  for h in IOKit/{IOTypes,IOReturn,IOLib,IOBufferMemoryDescriptor}.h libkern/c++/OSObject.h; do echo '#include "GpuHost.h"' > "$OUT/host/$h"; done
 -flags="-O1 -DGPU_HOST_TEST -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem $OUT/host -I$a/tests -I$t/tests/kernel -I$t -I$t/kernel -I$t/kernel/ArmSmmu4K -Idrivers/soc/gpu -I$a -I$pm4"
-+flags="-O1 -DGPU_HOST_TEST -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem $OUT/host -I$a/tests -I$t/tests/kernel -I$t -I$t/kernel -I$t/kernel/ArmSmmu4K -Idrivers/soc/gpu -Idrivers/common/include -I$a -I$pm4"
++fixtures="$t/tests/kernel"
++if [ "$(uname -s)" = Darwin ]; then
++  # MADV_DONTNEED on macOS can leave the simulated pages dirty. Only edit the test copy.
++  cp -R "$fixtures" "$OUT/fixtures"
++  sed 's/madvise(bytes,size,MADV_DONTNEED);/std::memset(bytes,0,size);/' "$fixtures/GpuHost.h" > "$OUT/fixtures/GpuHost.h"
++  fixtures="$OUT/fixtures"
++fi
++flags="-O1 -DGPU_HOST_TEST -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem $OUT/host -I$a/tests -I$fixtures -idirafter $t -I$t/kernel -I$t/kernel/ArmSmmu4K -Idrivers/soc/gpu -Idrivers/common/include -I$a -I$pm4"
  for f in "$t"/kernel/ArmSmmu4K/*.c "$pm4/AdrenoPM4.c"; do cc -std=c11 $flags -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"; done
- for f in "$t"/kernel/Gpu{Device,Memory,Residency,Scheduler,Space,SurfaceCache}.cpp "$t/tests/kernel/HostSched.cpp" "$a"/{A830Rings,NativeAdrenoRing,NativeAdrenoSmmuContext}.cpp; do
+-for f in "$t"/kernel/Gpu{Device,Memory,Residency,Scheduler,Space,SurfaceCache}.cpp "$t/tests/kernel/HostSched.cpp" "$a"/{A830Rings,NativeAdrenoRing,NativeAdrenoSmmuContext}.cpp; do
++for f in "$t"/kernel/Gpu{Device,Memory,Residency,Scheduler,Space,SurfaceCache}.cpp "$fixtures/HostSched.cpp" "$a"/{A830Rings,NativeAdrenoRing,NativeAdrenoSmmuContext}.cpp; do
    c++ -std=c++23 $flags -c "$f" -o "$OUT/obj/$(basename "$f" .cpp).o"
  done
 -for f in "$t"/tests/kernel/{gpu-device,sparse-memory}.cpp drivers/soc/gpu/tests/a830-rings.cpp; do
-+for f in "$t"/tests/kernel/{gpu-device,sparse-memory}.cpp drivers/soc/gpu/tests/{a830-rings,a830-scale}.cpp; do
++for f in "$fixtures"/{gpu-device,sparse-memory}.cpp drivers/soc/gpu/tests/{a830-rings,a830-scale}.cpp; do
    c++ -std=c++23 $flags "$f" "$OUT/obj/"*.o -pthread -o "$OUT/t"
    ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
  done
+@@ -540,6 +547,7 @@ mkdir -p "$OUT/host/IOKit"
+ echo '#include "GpuHost.h"' > "$OUT/host/IOKit/IOTypes.h"
+ flags="-O1 -DGPU_HOST_TEST -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem $OUT/host -I$t/tests/kernel -Idrivers/common/include -Idrivers/common/rpmh -I$t/kernel -I$g/adreno830 -I$p"
+ cc -std=c11 $flags -c "$p/Sm8750Rpmh.c" -o "$OUT/rpmh.o"
+-c++ -std=c++23 $flags drivers/soc/gpu/tests/bandwidth-votes.cpp "$p/Sm8750BandwidthVotes.cpp" "$OUT/rpmh.o" -pthread -o "$OUT/t"
++# Only the host mock uses std::atomic<std::thread::id>, whose constructor is not constexpr in libc++.
++c++ -std=c++23 -Dconstinit= $flags drivers/soc/gpu/tests/bandwidth-votes.cpp "$p/Sm8750BandwidthVotes.cpp" "$OUT/rpmh.o" -pthread -o "$OUT/t"
+ ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
+ '''

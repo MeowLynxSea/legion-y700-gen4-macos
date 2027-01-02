@@ -11,10 +11,10 @@ import shutil
 import subprocess
 
 HERE = Path(__file__).resolve().parent
-PIN = "13d1782c909ceb9c2be45ab45d6e3fd8f5826193"
-BUILDER = "35a2ce14aaa86a1d72f2a2750b7c6494a2a433d8690ea05d567b0ac55cc6d2f7"
-SOURCE = {'driver': '83c59bdbeb34b77f0c091ac1601fec87e1397da166673842aa97ec769d8e2fc6', 'backend': 'c8f9badee16c63c0b0c41e360cc752e137e13d45d58ed758c892c30a16850160'}
-HEADERS = {'gpu_abi.h': 'd8d269006c27499da9676130cab4d7661f93544f33b1fc13b017e432132292a3', 'shader_abi.h': '6aad72916736417cd841c0d584202bbde2f17e984a91b45156aaf204d21b2218', 'nir_commands.h': '68d44f780cf0837738a09ef4f93355b7eb9fdc14f7a73791e5c2296133aab825', 'SurfacePixels.h': '92911ed038c0ed6b8dfd97babb2f4c0ab71ba09259aca76c207bc4933fe1af30'}
+PIN = "59a4371f7d77ec0a1c6a22aea0a7f6aa04f89cd7"
+BUILDER = "ffdb088534edd9cc5234102fcadd5f93005b627f42296d5a5c4268035eda3e85"
+SOURCE = {'driver': '4034ac2cfa8206c18b9e75b23f30c3dc56864e89e7b5c5661329e6cb97b3d21f', 'backend': '706826ae88f594c25875348c5add282dca141cf771aa57ef1f8830908dca8203'}
+HEADERS = {'gpu_abi.h': 'd07ad8e5a444d82b70c862c5a3922f7650f25e1beb4f794b6fd9b9889b71c872', 'shader_abi.h': '3302fa73b4c7e437dd9b81765fa938e1a447d6b145bd31879ac9d5680e1c28d6', 'nir_commands.h': '68d44f780cf0837738a09ef4f93355b7eb9fdc14f7a73791e5c2296133aab825', 'SurfacePixels.h': '92911ed038c0ed6b8dfd97babb2f4c0ab71ba09259aca76c207bc4933fe1af30'}
 
 def tree_digest(root):
     digest = hashlib.sha256()
@@ -27,6 +27,12 @@ def tree_digest(root):
     return digest.hexdigest()
 
 
+def verify_headers(root):
+    for name, digest in HEADERS.items():
+        if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
+            raise ValueError("unexpected ABI header " + name)
+
+
 def stage(root, out, isolated=True, reference=False, trial=False):
     if reference and not isolated:
         raise ValueError("reference must stay isolated")
@@ -37,9 +43,7 @@ def stage(root, out, isolated=True, reference=False, trial=False):
             raise ValueError("need TurnipMetal " + PIN + " (" + name + ")")
     metal = out / "metal"
     driver = metal / "driver"
-    for name, digest in HEADERS.items():
-        if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
-            raise ValueError("unexpected ABI header " + name)
+    verify_headers(root)
     for name in SOURCE:
         shutil.copytree(root / name, metal / name)
     for name in HEADERS:
@@ -75,7 +79,7 @@ def build(root, out, vulkan, backend, isolated=True, reference=False, simdgroup_
     if release_npu and (simdgroup_trial or reference):
         raise ValueError("release cannot advertise trial capabilities")
     if simdgroup_trial and (reference or not isolated):
-        raise ValueError("experimental family is restricted to isolated trials")
+        raise ValueError("experimental routing is restricted to isolated trials")
     builder = root / "tools/metal_driver.py"
     if hashlib.sha256(builder.read_bytes()).hexdigest() != BUILDER:
         raise ValueError("unexpected upstream build helper")

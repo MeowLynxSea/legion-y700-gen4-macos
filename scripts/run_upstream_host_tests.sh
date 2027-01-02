@@ -245,7 +245,11 @@ if hashlib.sha256((source / "tools/metal_driver.py").read_bytes()).hexdigest() !
     sys.exit("unexpected TurnipMetal driver build helper")
 if driver.tree_digest(source / "kernel") != graphics.KERNEL:
     sys.exit("unexpected TurnipMetal kernel sources")
-driver.stage(source, out / "driver-stage", isolated=False, trial=True)
+metal = driver.stage(source, out / "driver-stage", isolated=False, trial=True)
+# Apple4-7 and the WindowServer exception are provided by 1.3, even with NPU routing off.
+policy = Path("driver/Capabilities.mm")
+if (metal / policy).read_bytes() != (source / policy).read_bytes():
+    sys.exit("Elden overlay changed the upstream GPU family policy")
 air.stage(source, out / "air-stage")
 print(f"  TurnipMetal {pin[:8]} driver and AIR patches applied cleanly.")
 PYTM

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Y700 · TurnipMetal 1.2.0
 
-板级基线仍为 [OnePlus 1.1.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0)。[GPU 补丁](../patches/v1.1.0-elden/06-turnipmetal-1.2.patch) 在原有 `06-gpu.patch` 之后应用。它将内核核心、用户态驱动、AIR 编译器、Mesa 补丁和像素布局统一到 [TurnipMetal 13d1782](https://github.com/yzddmr6/TurnipMetal/releases/tag/v1.2.0)。保持 Elden 的 ZAP 校验、温控、频率上下限、忙碌度策略。
+板级基线仍为 [OnePlus 1.1.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0)。[GPU 补丁](https://github.com/chenyuhao0628/legion-y700-gen4-macos/blob/2f8e0902e46f4ef0d531628e7be55a520f4593b2/patches/v1.1.0-elden/06-turnipmetal-1.2.patch) 在原有 `06-gpu.patch` 之后应用。它将内核核心、用户态驱动、AIR 编译器、Mesa 补丁和像素布局统一到 [TurnipMetal 13d1782](https://github.com/yzddmr6/TurnipMetal/releases/tag/v1.2.0)。保持 Elden 的 ZAP 校验、温控、频率上下限、忙碌度策略。
 
 ## 上游覆盖范围
 

@@ -1,7 +1,9 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Y700 Gen 4 的 TurnipMetal 统一计算实验
 
-一加板级基线为 v1.1.0 的 `7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0`。应用完整的 [Elden 补丁序列](../../patches/v1.1.0-elden/series) 后，GPU 使用 [TurnipMetal 1.2.0](https://github.com/yzddmr6/TurnipMetal/tree/13d1782c909ceb9c2be45ab45d6e3fd8f5826193)。见[移植范围和实机对照](../../docs/TURNIPMETAL_1_2.md)。
+一加板级基线仍为 v1.1.0 的 `7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0`。应用完整的 [Elden 补丁序列](../../patches/v1.1.0-elden/series) 后，GPU 使用 [TurnipMetal v1.3.0 正式版](https://github.com/yzddmr6/TurnipMetal/releases/tag/v1.3.0)（`59a4371f7d77ec0a1c6a22aea0a7f6aa04f89cd7`）。
+
+**升级须配套更换内核和用户态驱动。** 1.3 的 GPU ABI 从 2 升至 3，共享事件改用 IOSurfaceSharedEvent，提交和等待等方法的编号也已改变。请一起重建 Sm8750Gpu、Mesa 后端、TurnipMetal.bundle、AIR 插件和缓存标识。不要在 1.2 内核上加载 1.3 隔离驱动。[1.2 的实机对照数据](../../docs/TURNIPMETAL_1_2.md) 仅适用于旧版。
 
 ## 随 v1 发布的实验开关
 
@@ -9,7 +11,7 @@
 
 * 发布内核自动启动传感器，不依赖状态栏或控制服务。只在开启时分配计算缓冲区并加载设备自带的工厂固件。首次成功开启后，内核保留已隔离的映射和 DSP 会话直到重启。关闭会撤下计算入口，排空队列、清零缓冲区并释放租约。它不强制断电或回收全部常驻内存。
 * [服务](runtime/npud.cpp) 仅接受本机管理员进程（UID 0）或当前前台用户，先验证固件、队列和已知矩阵结果，再接收有界计算请求。状态中心显示成功完成的应用请求数，含资格检查，不计启用自检。超时或失败时保留完整 GPU 路径。硬件初始化失败后，单次启动保护可能要求重启后才能再次尝试。
-* 默认使用原生家族。仅在开关开启期间创建、线程组上限至少为 1024 的设备才报告 Apple4 至 Apple7。设备存续期间保持家族不变，关闭后停止 NPU 分工。已经选择的向量内核继续在 GPU 执行。该选项会影响同一时段打开的其他应用。Metal 家族查询也涵盖图形能力，本实验只验证部分计算路径，不能据此宣称符合 Apple7 的全部规范。
+* GPU 家族由上游驱动决定。普通应用在 NPU 关闭时也可查询 Apple4 至 Apple7、Metal 3 和 Mac Catalyst 1、2。WindowServer 保留上游对 Apple4 至 Apple7 的限制。Elden 向量优化仍要求创建设备时已开启 NPU 且线程组上限至少为 1024。关闭开关后停止 NPU 分工，已选择的向量内核可继续在 GPU 上执行。
 * [AIR 编译器补丁](runtime/compiler.patch) 在普通计算内核中将未定义的值具体化为零，保留 poison 和指针处理，避免未定义值经 SIMD 组运算传播。半精度矩阵点积内部使用 FP32，按指令声明的类型返回。TurnipMetal 已有线程组异步复制、矩阵乘加和归约的降级实现。MPS 自行选择着色器。驱动没有应用名、模型、函数名或特定矩阵大小白名单。
 * 支持单平面分块、批量平面和相邻网格输入复用。驱动将每个进程的 16 MiB [共享区](runtime/SharedArena.h) 包装成 Metal 缓冲区。服务验证共享对象后，由[内核](native/ArenaBinding.inc)固定物理页并映射到 DSP 数据窗口。队列空闲时才能换页，切换前清除旧映射并刷新该上下文的 TLB。GPU 写入的面板和 DSP 读写的是同一组页，套接字只传控制信息。释放时数据窗口取消映射，不再预留第二块 16 MiB 的内核面板。绑定失败时由 GPU 完成原网格。矩阵打包、布局转换和结果写回仍消耗内存带宽。保留的旧诊断协议允许显式传输数据，不用于系统 Metal 分工。
 * [传输协议](runtime/Wave.h) 每波最多四槽，接收一个有效块即可提交给常驻队列。服务按固定布局计算长度，拒绝普通文件、不同用户的共享区、非法槽位及跨连接复用。中断时排空已提交的槽并保留 GPU 重算路径。停用后已分配的进程私有 Metal 缓冲区可保留至进程退出。关闭状态下服务阻塞等待命令或退出信号。计算期间申请防空闲睡眠，空闲约两秒后随租约释放，不影响手动睡眠。
@@ -21,7 +23,7 @@
 
 在仓库根目录执行。使用与上面固定版本相符的原始 v1 预编译目录、上游源码、TurnipMetal、Mesa 头文件及 arm64e 后端。另需 IOHIDFamily 提交 `777ccd9698845aadf711e32d843c8c9b777431d9`、macOS 26.5 内核头、macOS 27 SDK、支持 Hexagon V79 的 LLVM 和 lld。目标目录必须是新路径。
 
-请用新版 TurnipMetal 的 `tools/metal_backend.py` 从同一份打过补丁的 Mesa 源码重建 `libadreno.a` 和 `libturnip.a`。Mesa 基线为 `410402205e4a54f6b596f30afbfa48903b2a574b`，使用 1.2.0 的完整 `mesa/series`，包含 0068 和 0069。旧静态库无法通过源码摘要识别，请勿复用。
+请用新版 TurnipMetal 的 `tools/metal_backend.py` 从同一份打过补丁的 Mesa 源码重建 `libadreno.a` 和 `libturnip.a`。Mesa 基线为 `410402205e4a54f6b596f30afbfa48903b2a574b`，使用 1.3.0 的完整 `mesa/series`，包括最新的 0070。旧静态库无法通过源码摘要识别，请勿复用。
 
 编译器还需要以下两项本机构建输入。
 
@@ -54,7 +56,7 @@ tools/EldenMetalNPU/build/planeprobe
 
 [原生计算测试](runtime/SimdProbe.mm) 使用普通 Metal 设备和并发编码器。它测试转置读取、FP16 输入与 FP32 累加、四个 SIMD 组内的独立归约和逐元素网格。可分别在关闭和开启时运行，对照输出及状态中心请求增量。测试无需应用选择器或环境变量。
 
-[MPS 布局测试](runtime/MPSLayouts.mm) 覆盖两种精度、非整齐的行列数、填充步长、转置和非零 β。在关闭和开启状态分别运行 `mpslayouts 0`、`mpslayouts 1`，校验家族查询和全部输出。用 `printf D | nc -U -w 2 /var/run/elden-npu-control-v1.sock` 查询服务的直连、旧协议中转、切换、拒绝及活动绑定计数。计数按服务进程累计，不能直接等同于最终采纳次数。
+[MPS 布局测试](runtime/MPSLayouts.mm) 覆盖两种精度、非整齐的行列数、填充步长、转置和非零 β。在 NPU 关闭和开启状态下都运行 `mpslayouts 1`，校验家族查询和全部输出。用 `printf D | nc -U -w 2 /var/run/elden-npu-control-v1.sock` 查询服务的直连、旧协议中转、切换、拒绝及活动绑定计数。计数按服务进程累计，不能直接等同于最终采纳次数。
 
 ## 系统驱动与隔离实验的适配范围
 

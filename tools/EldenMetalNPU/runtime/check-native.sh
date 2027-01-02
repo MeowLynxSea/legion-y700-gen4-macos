@@ -48,7 +48,8 @@ for mode in off on off; do
     check_steps "$expected" ./gridprobe
     check_steps "$expected" ./convprobe
     check_steps 0 ./standardprobe mps 1024 3 --changing
-    check_steps 0 ./mpslayouts "$expected"
+    # TurnipMetal 1.3 exposes Apple7 independently of NPU routing.
+    check_steps 0 ./mpslayouts 1
     check_steps 0 ./ordinary metal
     # Vector calibration may execute both accelerators while retaining
     # the faster GPU reference. A completed probe is not an adoption.

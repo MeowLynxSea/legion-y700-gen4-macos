@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Rebuild the GPU in a hydrated Elden 1.1 prebuilt when packaging TurnipMetal 1.2 on macOS."""
+"""Rebuild the GPU in a hydrated Elden 1.1 prebuilt when packaging TurnipMetal 1.3 on macOS."""
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
@@ -10,7 +10,7 @@ import sys
 # Order matters for weak symbol selection. The source list comes from the
 # Elden base's tools/build-support/drivers.py graphics() + NativeKextGlue.
 OBJECT_LIST = "406742038f1cfe62e45686a214bed6916ceb98174a8aa059d746ff2ab041cf90"
-KERNEL = "1c81a77f445fb0ef06e22140ecc8f6fc5df575a6aecbd1cbdd588e9c96f60100"
+KERNEL = "3bc878747396eba08e24d35e34905273b42e15edb36ff74386ec3ec3632ee447"
 # These units are unchanged and don't depend on the changed private GPU structures.
 # Keep the original cache maintenance code, board firmware pins and kext entry points.
 KEEP = {"GpuCache.o", "VendorFirmware.o", "NativeKextGlue.o"}
@@ -26,34 +26,13 @@ def object_list(gpu):
     return objects
 
 
-def sdk_headers(headers, work):
-    # SDK copies omit private declarations that are in the kernel used by
-    # the pinned board. No new virtual methods or fields. Only the temporary
-    # include directory for this build sees these declarations.
-    user = Path("IOKit/IOUserClient.h")
-    text = (headers / user).read_text()
-    anchor = "OSDeclareAbstractStructorsWithDispatch(IOUserClient);"
-    if text.count(anchor) != 1 or "copyObjectForPortNameInTask" in text:
-        raise ValueError("unexpected IOUserClient SDK header")
-    (work / user).parent.mkdir()
-    (work / user).write_text(text.replace(anchor, anchor + """
-protected:
-    static IOReturn copyObjectForPortNameInTask(task_t, mach_port_name_t, OSObject **);
-    static IOReturn copyPortNameForObjectInTask(task_t, OSObject *, mach_port_name_t *);
-"""))
-    (work / "gpu-sdk.h").write_text("""#include <IOKit/IOLib.h>
-#include <kern/thread.h>
-extern "C" kern_return_t clear_wait(thread_t, wait_result_t);
-extern "C" void delay_for_interval(uint32_t, uint32_t);
-""")
-
-
 def rebuild(tree, turnip, out, work):
-    from runtime.driver import tree_digest
+    from runtime.driver import tree_digest, verify_headers
 
     core = turnip / "kernel"
     if tree_digest(core) != KERNEL:
-        raise ValueError("expected the matching TurnipMetal 1.2 kernel")
+        raise ValueError("expected the matching TurnipMetal 1.3 kernel")
+    verify_headers(turnip)
     gpu = out / "native-kexts/Sm8750Gpu"
     objects = object_list(gpu)
     drivers = tree / "drivers"
@@ -73,7 +52,12 @@ def rebuild(tree, turnip, out, work):
     work.mkdir()
     sdk = Path(subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip())
     headers = sdk / "System/Library/Frameworks/Kernel.framework/Headers"
-    sdk_headers(headers, work)
+    # Private time and wait declarations missing from the public SDK.
+    (work / "gpu-sdk.h").write_text("""#include <IOKit/IOLib.h>
+#include <kern/thread.h>
+extern "C" kern_return_t clear_wait(thread_t, wait_result_t);
+extern "C" void delay_for_interval(uint32_t, uint32_t);
+""")
     resource = subprocess.check_output(["xcrun", "clang", "-print-resource-dir"], text=True).strip()
     includes = [work, turnip, *folders, soc, drivers / "board/erhai/gpu", drivers / "soc/frametrace",
                 *(common / name for name in ("include", "irq", "smmu", "mdt", "fat", "rpmh", "hid", "log"))]

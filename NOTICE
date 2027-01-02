@@ -110,8 +110,8 @@ The v1.1.0-elden GPU overlay incorporates Adreno power, wake and scaler changes
 from yzddMr6/onepluspad-2pro-macos v1.2.0 (MIT and BSD-2-Clause-Patent).
 Original file licenses apply. Copyright (c) 2026 yzddMr6 and contributors.
 https://github.com/yzddmr6/onepluspad-2pro-macos/tree/f54fbf6c57a8a744725562eb211d82712d6c9869
-The overlay and tools/EldenMetalNPU target TurnipMetal 1.2.0 at
-13d1782c909ceb9c2be45ab45d6e3fd8f5826193 (BSD-2-Clause-Patent).
+The overlay and tools/EldenMetalNPU target TurnipMetal 1.3.0 at
+59a4371f7d77ec0a1c6a22aea0a7f6aa04f89cd7 (BSD-2-Clause-Patent).
 The historical v1.0.0-elden source patches target TurnipMetal
 20f51840c8c2849e208c6e60def9065c5ec51d14 (BSD-2-Clause-Patent).
 Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.

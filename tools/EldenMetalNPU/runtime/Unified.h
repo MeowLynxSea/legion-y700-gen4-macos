@@ -29,8 +29,7 @@ inline bool profileEligible(bool matrix) {
 #endif
 }
 
-// A single-device compute profile. The experimental capabilities never apply
-// to the compositor, or to an application that didn't select the trial.
+// Routing is independent of the GPU families reported by TurnipMetal.
 enum class Mode { Default, GPU, Audit, Serial, Fixed, Parallel };
 inline Mode mode() {
 #ifdef ELDEN_NPU_RELEASE

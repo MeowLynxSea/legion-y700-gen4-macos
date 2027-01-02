@@ -10,11 +10,11 @@ from tools.EldenMetalNPU.native import graphics, stage
 from tools.EldenMetalNPU.runtime import driver
 
 
-class Turnip12(unittest.TestCase):
+class Turnip13(unittest.TestCase):
     def test_lockstep(self):
         patches = Path(__file__).resolve().parents[1] / "patches/v1.1.0-elden"
         series, files = load_series_diffs(patches)
-        self.assertLess(series.index("06-gpu.patch"), series.index("06-turnipmetal-1.2.patch"))
+        self.assertLess(series.index("06-gpu.patch"), series.index("06-turnipmetal-1.3.patch"))
         self.assertEqual(stage.METAL, driver.PIN)
         self.assertIn(f'+commit = "{driver.PIN}"', files["pins/turnipmetal.lock.toml"])
 
@@ -41,10 +41,9 @@ class Turnip12(unittest.TestCase):
                 obj.touch()
                 self.assertEqual(graphics.object_list(gpu), [obj])
 
-    def test_unrecognized_sdk_rejected(self):
+    def test_old_gpu_abi_rejected_before_build(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / "IOKit").mkdir()
-            (root / "IOKit/IOUserClient.h").write_text("// unknown")
-            with self.assertRaisesRegex(ValueError, "unexpected IOUserClient"):
-                graphics.sdk_headers(root, root / "build")
+            (root / "gpu_abi.h").write_text("enum { GpuAbiVersion = 2 };")
+            with self.assertRaisesRegex(ValueError, "gpu_abi.h"):
+                driver.verify_headers(root)

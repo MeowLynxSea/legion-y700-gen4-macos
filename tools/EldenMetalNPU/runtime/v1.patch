@@ -85,35 +85,6 @@
  }
  - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
      AdrenoTexture *bound = (AdrenoTexture *)texture;
---- a/driver/Capabilities.mm
-+++ b/driver/Capabilities.mm
-@@ -4,6 +4,7 @@
- #import "CounterSamples.h"
- #import "Texture.h"
-
-+#include "elden/runtime/Unified.h"
- #include <algorithm>
- #include <stdlib.h>
-
-@@ -60,7 +61,17 @@
- - (NSUInteger)featureProfile { return macFeatureProfile; }
- - (void)initLimits { *const_cast<MTLDeviceLimits *>(self.limits) = limitsFor(_gpu); }
-
--- (BOOL)supportsFamily:(MTLGPUFamily)family { return std::ranges::find(families, family) != std::end(families); }
-+- (BOOL)supportsFamily:(MTLGPUFamily)family {
-+#ifdef ELDEN_SIMDGROUP_TRIAL
-+    const bool experimental=elden::compute::mode()!=elden::compute::Mode::Default;
-+#elif defined(ELDEN_NPU_RELEASE)
-+    const bool experimental=_experimentalCompute;
-+#else
-+    const bool experimental=false;
-+#endif
-+    if (experimental && family>=MTLGPUFamilyApple4 && family<=MTLGPUFamilyApple7) return YES;
-+    return std::ranges::find(families, family) != std::end(families);
-+}
-
- - (BOOL)supportsFeatureSet:(NSUInteger)set {
-     // MTLFeatureSet_iOS_GPUFamily1_v1 to iOS_GPUFamily5_v1 are Apple families at a system version; 10000 up are the Mac's.
 --- a/driver/Recording.h
 +++ b/driver/Recording.h
 @@ -4,6 +4,7 @@
@@ -258,7 +229,7 @@
 +#ifdef ELDEN_NPU_RELEASE
 +    // A process which already chose the experimental kernels retains
 +    // their GPU vector lowering if NPU routing is switched off mid-run.
-+    const bool vectors=_recording.device->_experimentalCompute;
++    const bool vectors=_recording.device->_vectorCompute;
 +#else
 +    const bool vectors=profile!=Mode::Default;
 +#endif
@@ -518,7 +489,7 @@
  @public
      adreno::Device *_gpu;
 +#ifdef ELDEN_NPU_RELEASE
-+    bool _experimentalCompute;
++    bool _vectorCompute;
 +#endif
      std::atomic<uint64_t> _allocatedBytes;
      std::mutex _sparseLock;                            // of where the tiles of all sparse resources are, in the order of their changes
@@ -542,11 +513,11 @@
 +    if (!self.limits->maxTotalComputeThreadsPerThreadgroup) [self initLimits];
      if (!(_compiler = [self newCompilerWithFlags:shader::serviceFlags])) return nil;
 +#ifdef ELDEN_NPU_RELEASE
-+    // Keep capabilities stable across the device lifetime. Only devices
-+    // opened during an opt-in session can select the experimental kernels.
-+    // Routing itself still checks the live switch at each candidate grid.
-+    _experimentalCompute=elden::compute::mode()==elden::compute::Mode::Parallel &&
-+                         self.limits->maxTotalComputeThreadsPerThreadgroup>=1024;
++    // Vector lowering stays opt-in for devices created during a session.
++    // The live switch still gates DSP work at submission. GPU families
++    // and the compositor exception belong to upstream Capabilities.mm.
++    _vectorCompute=elden::compute::mode()==elden::compute::Mode::Parallel &&
++                   self.limits->maxTotalComputeThreadsPerThreadgroup>=1024;
 +#endif
      _surfaces = [NSMapTable strongToWeakObjectsMapTable];
      _specialTextures = [NSMapTable strongToWeakObjectsMapTable];
