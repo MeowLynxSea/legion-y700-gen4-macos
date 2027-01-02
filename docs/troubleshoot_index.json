@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 249,
+    "total": 250,
     "troubleshooting": 38,
-    "pitfalls": 188,
+    "pitfalls": 189,
     "playbook": 23
   },
   "entries": [
@@ -26,8 +26,10 @@
         "SDAM2",
         "erhai-panic-record=0xc2200000",
         "machdep.sm8750_last_panic",
-        "pstore-console=0xc2000000",
-        "machdep.sm8750_last_console"
+        "machdep.sm8750_last_console",
+        "erhai-panic-record",
+        "blackbox-last-reset.txt",
+        "machdep.erhai_panic_area"
       ],
       "excerpt": "Y700 四代（`TB322FC`）的默认内核启动参数已经全程开启三套跨重启保留的硬件黑匣子： 复位原因黑匣子（`erhai-reset-cause-sdam=0x6e` → `machdep.sm8750_last_reset`）：保存在 PMK8550 PMIC 的 `SDAM2` 非易失寄存器里，明确记录上一次是如何结束的（正常重启 / 内核 panic / 看门狗超时 / 启动守卫复位）。 内核崩溃现场黑匣子（`erhai-p…"
     },
@@ -5367,7 +5369,7 @@
       "section": "#188",
       "anchor": "",
       "start_line": 2646,
-      "end_line": 2657,
+      "end_line": 2658,
       "title": "Pitfall #188 [P1] android_boot_switch",
       "display_title": "android_boot_switch",
       "severity": "P1",
@@ -5382,6 +5384,28 @@
         "target == STAGE0_ID_ANDROID ? \"-h\" : \"-r\""
       ],
       "excerpt": "A direct restart from macOS can stall at the Android boot screen. Power off for Android and restart for other targets. Confirm before writing the one-shot selection and restore the previous choice if the power request fails or is cancelled."
+    },
+    {
+      "id": "pitfall:189",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#189",
+      "anchor": "",
+      "start_line": 2660,
+      "end_line": 2673,
+      "title": "Pitfall #189 [P0] powerkey_watchdog",
+      "display_title": "powerkey_watchdog",
+      "severity": "P0",
+      "subsystem": "powerkey_watchdog",
+      "pitfalls": [
+        189
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "powerkey_watchdog"
+      ],
+      "excerpt": "A stalled pstore writer can trap the CPU guard with interrupts masked. Bound contention and persist the reset cause before diagnostics. Bound refresh retries and console queries, and honor the original sleep deadline after delayed publicat…"
     },
     {
       "id": "playbook:playbook",

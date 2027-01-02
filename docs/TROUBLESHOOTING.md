@@ -5,7 +5,7 @@
 <!-- AUTO-INDEX:START -->
 ## 快速排障索引（症状 / 报错签名速查）
 
-> **命令行检索**覆盖本文、全部 188 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
+> **命令行检索**覆盖本文、全部 189 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
 > `python3 scripts/elden_kb.py search "<报错码或症状>" --json` · `python3 scripts/elden_kb.py diagnose <黑匣子日志.txt>`
 
 | 章节 | 症状 / 排障主题 | 关联 Pitfall | 跳转 |
@@ -53,7 +53,7 @@
 Y700 四代（`TB322FC`）的默认内核启动参数已经全程开启**三套跨重启保留的硬件黑匣子**：
 1. **复位原因黑匣子（`erhai-reset-cause-sdam=0x6e` → `machdep.sm8750_last_reset`）**：保存在 PMK8550 PMIC 的 `SDAM2` 非易失寄存器里，明确记录上一次是如何结束的（正常重启 / 内核 panic / 看门狗超时 / 启动守卫复位）。
 2. **内核崩溃现场黑匣子（`erhai-panic-record=0xc2200000` → `machdep.sm8750_last_panic`）**：保存在独立物理保留内存中，记录上一次内核 panic 的堆栈与故障现场。
-3. **重启前内核日志环形黑匣子（`pstore-console=0xc2000000`，2 MiB → `machdep.sm8750_last_console`）**：重启不丢失，完整留存**上一次重启/睡死/崩溃前最后吐出的内核日志**。
+3. **重启前的内核日志**由 `machdep.sm8750_last_console` 从 `erhai-panic-record` 的多份镜像中恢复。若日志为空，查看 `blackbox-last-reset.txt` 中的 `machdep.erhai_panic_area`，核对复位后保留下来的数据量。
 
 ### 场景 A：平板自己重启、睡死或卡顿后，重新开机能进桌面（最常用）
 
@@ -68,7 +68,7 @@ sudo bash scripts/collect_blackbox_logs.sh --skip-system-log
 如果平板上没有仓库脚本，直接手动运行这两条原生命令也能立刻导出三大黑匣子：
 
 ```bash
-sudo sysctl -n machdep.sm8750_last_reset machdep.sm8750_last_panic > ~/Desktop/last-reset.txt
+sudo sysctl -n machdep.sm8750_last_reset machdep.sm8750_last_panic machdep.erhai_panic_area > ~/Desktop/last-reset.txt
 sudo sysctl -n machdep.sm8750_last_console > ~/Desktop/last-console.txt
 ```
 
