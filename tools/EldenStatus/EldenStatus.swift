@@ -3378,18 +3378,25 @@ final class StatusPopoverController: NSViewController {
             return
         }
         pluginDetailHeaderLabel.stringValue = panel.spec.title
+        let detailSpec: EldenPluginCardSpec
+        if let nested = panel.spec.spec, !nested.items.isEmpty {
+            detailSpec = nested
+        } else {
+            let fallbackTitle = (panel.spec.subtitle?.isEmpty == false) ? panel.spec.subtitle! : panel.spec.title
+            detailSpec = EldenPluginCardSpec(
+                title: fallbackTitle,
+                symbol: panel.spec.symbol,
+                placement: "plugins_page",
+                items: panel.spec.items ?? panel.spec.spec?.items ?? []
+            )
+        }
         let pseudoCard = PluginSupervisor.RenderedPluginCard(
             pluginId: panel.pluginId,
             pluginName: panel.pluginName,
-            spec: EldenPluginCardSpec(
-                title: panel.spec.subtitle ?? panel.spec.title,
-                symbol: panel.spec.symbol,
-                placement: "plugins_page",
-                items: panel.spec.items ?? []
-            ),
+            spec: detailSpec,
             degradedNote: panel.degradedNote
         )
-        let cardView = buildDeclarativePluginCard(pseudoCard)
+        let cardView = buildDeclarativePluginCard(pseudoCard, maxItems: PluginSupervisor.maxPanelItems)
         pluginDetailContentStack.addArrangedSubview(cardView)
         cardView.widthAnchor.constraint(equalTo: pluginDetailContentStack.widthAnchor).isActive = true
     }
@@ -3553,7 +3560,10 @@ final class StatusPopoverController: NSViewController {
         }
     }
 
-    private func buildDeclarativePluginCard(_ card: PluginSupervisor.RenderedPluginCard) -> PanelSection {
+    private func buildDeclarativePluginCard(
+        _ card: PluginSupervisor.RenderedPluginCard,
+        maxItems: Int = PluginSupervisor.maxCardItems
+    ) -> PanelSection {
         let headerIcon = Theme.icon(card.spec.symbol ?? "puzzlepiece.extension", size: 13)
         headerIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
         let titleLbl = Theme.label(card.spec.title, size: 12.5, weight: .semibold, color: .secondaryLabelColor)
@@ -3565,7 +3575,7 @@ final class StatusPopoverController: NSViewController {
             rows.append(warn)
         }
 
-        for item in card.spec.items.prefix(12) {
+        for item in card.spec.items.prefix(maxItems) {
             let iconName = item.symbol ?? "circle.fill"
             switch item.kind {
             case "metric":
@@ -3667,10 +3677,31 @@ final class StatusPopoverController: NSViewController {
                 rows.append(wrap)
 
             case "grid":
-                let btns = Array((item.gridButtons ?? []).prefix(8))
+                let btns = Array((item.gridButtons ?? []).prefix(PluginSupervisor.maxGridButtons))
+                let gridTitle = item.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let gridSubtitle = item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 var idx = 0
                 let gridStack = NSStackView()
                 gridStack.orientation = .vertical; gridStack.alignment = .leading; gridStack.spacing = 4
+                if !gridTitle.isEmpty {
+                    let headerRow: NSView
+                    if let sym = item.symbol, !sym.isEmpty {
+                        let icon = Theme.icon(sym, size: 13)
+                        icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+                        headerRow = Theme.row([icon, Theme.label(gridTitle, size: 12.5, weight: .medium), Theme.spacer()], spacing: 6)
+                    } else {
+                        headerRow = Theme.label(gridTitle, size: 12.5, weight: .medium)
+                    }
+                    gridStack.addArrangedSubview(headerRow)
+                    headerRow.widthAnchor.constraint(equalTo: gridStack.widthAnchor).isActive = true
+                }
+                if !gridSubtitle.isEmpty {
+                    let subLbl = Theme.label(gridSubtitle, size: 11.5, color: .secondaryLabelColor)
+                    subLbl.maximumNumberOfLines = 2
+                    subLbl.lineBreakMode = .byWordWrapping
+                    gridStack.addArrangedSubview(subLbl)
+                    subLbl.widthAnchor.constraint(equalTo: gridStack.widthAnchor).isActive = true
+                }
                 while idx < btns.count {
                     func makeGridBtn(_ spec: EldenPluginGridButton) -> NSButton {
                         let b = NSButton(title: spec.title, target: self, action: #selector(handlePluginButton(_:)))

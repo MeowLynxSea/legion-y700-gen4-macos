@@ -308,6 +308,18 @@ final class PluginSupervisor {
     var slotManager: SlotManager = .shared
     var slotHandshakeTimeoutOverride: TimeInterval?
 
+    /// Broker-enforced declarative UI bounds (cards stay compact; dedicated panels allow richer layouts).
+    nonisolated static let maxCardItems = 12
+    nonisolated static let maxPanelItems = 32
+    nonisolated static let maxGridButtons = 8
+    nonisolated static let maxSegmentedOptions = 5
+
+    /// Optional test hook invoked when Broker sanitization truncates declarative UI fields.
+    static var truncationWarningHandler: ((String) -> Void)?
+
+    /// Optional test hook invoked when `writeRuntimeSnapshot()` detects a user-visible state/UI change.
+    var onRuntimeChanged: (() -> Void)?
+
     /// Custom directory overrides for unit testing.
     var builtinDirOverride: URL?
     var adminDirOverride: URL?
@@ -1327,7 +1339,7 @@ final class PluginSupervisor {
                 newSpec = nil
             } else if let pData = try? JSONSerialization.data(withJSONObject: params),
                       let decoded = try? JSONDecoder().decode(EldenPluginCardSpec.self, from: pData) {
-                newSpec = Self.sanitizeCardSpec(decoded)
+                newSpec = Self.sanitizeCardSpec(decoded, maxItems: Self.maxCardItems, context: "ui.card", pluginId: pluginId)
             } else {
                 reply(id: reqId, ok: false, error: "invalid_card_schema", to: fd)
                 return
@@ -1373,7 +1385,7 @@ final class PluginSupervisor {
                 newSpec = nil
             } else if let pData = try? JSONSerialization.data(withJSONObject: params),
                       let decoded = try? JSONDecoder().decode(EldenPluginPanelSpec.self, from: pData) {
-                newSpec = Self.sanitizePanelSpec(decoded)
+                newSpec = Self.sanitizePanelSpec(decoded, pluginId: pluginId)
             } else {
                 reply(id: reqId, ok: false, error: "invalid_panel_schema", to: fd)
                 return
@@ -1738,7 +1750,17 @@ final class PluginSupervisor {
         }
     }
 
-    private static func sanitizeUIItem(_ item: EldenPluginUIItem) -> EldenPluginUIItem {
+    private static func logTruncationWarning(pluginId: String, context: String, field: String, count: Int, cap: Int) {
+        let msg = "[PluginSupervisor] truncated \(context).\(field) for plugin \(pluginId): \(count) -> \(cap)"
+        NSLog("%@", msg)
+        truncationWarningHandler?(msg)
+    }
+
+    private static func sanitizeUIItem(
+        _ item: EldenPluginUIItem,
+        context: String = "ui.item",
+        pluginId: String = "unknown"
+    ) -> EldenPluginUIItem {
         func clip(_ s: String?, _ limit: Int) -> String? {
             guard let s else { return nil }
             let clean = s.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
@@ -1748,7 +1770,10 @@ final class PluginSupervisor {
             Array(raw.filter(\.isFinite).prefix(32))
         }
         let cleanGrid: [EldenPluginGridButton]? = item.gridButtons.map { raw in
-            Array(raw.prefix(8).map { btn in
+            if raw.count > Self.maxGridButtons {
+                logTruncationWarning(pluginId: pluginId, context: context, field: "grid_buttons", count: raw.count, cap: Self.maxGridButtons)
+            }
+            return Array(raw.prefix(Self.maxGridButtons).map { btn in
                 EldenPluginGridButton(
                     id: clip(btn.id, 64) ?? "",
                     title: clip(btn.title, 20) ?? "",
@@ -1757,6 +1782,12 @@ final class PluginSupervisor {
                     tone: clip(btn.tone, 16)
                 )
             })
+        }
+        let cleanOptions: [String]? = item.options.map { raw in
+            if raw.count > Self.maxSegmentedOptions {
+                logTruncationWarning(pluginId: pluginId, context: context, field: "options", count: raw.count, cap: Self.maxSegmentedOptions)
+            }
+            return Array(raw.prefix(Self.maxSegmentedOptions).compactMap { clip($0, 24) })
         }
         return EldenPluginUIItem(
             kind: item.kind,
@@ -1772,20 +1803,29 @@ final class PluginSupervisor {
             maxValue: item.maxValue.flatMap { $0.isFinite ? $0 : nil },
             series: cleanSeries,
             gridButtons: cleanGrid,
-            options: item.options.map { Array($0.prefix(5).compactMap { clip($0, 24) }) },
+            options: cleanOptions,
             buttonTitle: clip(item.buttonTitle, 24),
             tone: clip(item.tone, 16)
         )
     }
 
-    /// Clamps card item counts and field string lengths at the broker boundary to prevent UI DoS.
-    private static func sanitizeCardSpec(_ spec: EldenPluginCardSpec) -> EldenPluginCardSpec {
+    /// Clamps item counts and field string lengths at the broker boundary to prevent UI DoS.
+    /// Compact dashboard cards default to 12 items; dedicated panels (`sidebar_inline` / `subpage`) allow up to 32.
+    private static func sanitizeCardSpec(
+        _ spec: EldenPluginCardSpec,
+        maxItems: Int = maxCardItems,
+        context: String = "ui.card",
+        pluginId: String = "unknown"
+    ) -> EldenPluginCardSpec {
         func clip(_ s: String?, _ limit: Int) -> String? {
             guard let s else { return nil }
             let clean = s.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
             return clean.count <= limit ? clean : String(clean.prefix(limit))
         }
-        let items = spec.items.prefix(12).map { sanitizeUIItem($0) }
+        if spec.items.count > maxItems {
+            logTruncationWarning(pluginId: pluginId, context: context, field: "items", count: spec.items.count, cap: maxItems)
+        }
+        let items = spec.items.prefix(maxItems).map { sanitizeUIItem($0, context: context, pluginId: pluginId) }
         return EldenPluginCardSpec(
             title: clip(spec.title, 48) ?? "插件卡片",
             symbol: clip(spec.symbol, 48),
@@ -1795,14 +1835,17 @@ final class PluginSupervisor {
         )
     }
 
-    private static func sanitizePanelSpec(_ spec: EldenPluginPanelSpec) -> EldenPluginPanelSpec {
+    private static func sanitizePanelSpec(_ spec: EldenPluginPanelSpec, pluginId: String = "unknown") -> EldenPluginPanelSpec {
         func clip(_ s: String?, _ limit: Int) -> String? {
             guard let s else { return nil }
             let clean = s.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
             return clean.count <= limit ? clean : String(clean.prefix(limit))
         }
         let sanitizedItems: [EldenPluginUIItem]? = spec.items.map { rawItems in
-            rawItems.prefix(16).map { sanitizeUIItem($0) }
+            if rawItems.count > Self.maxPanelItems {
+                logTruncationWarning(pluginId: pluginId, context: "ui.panel", field: "items", count: rawItems.count, cap: Self.maxPanelItems)
+            }
+            return rawItems.prefix(Self.maxPanelItems).map { sanitizeUIItem($0, context: "ui.panel", pluginId: pluginId) }
         }
         return EldenPluginPanelSpec(
             title: clip(spec.title, 28) ?? "插件面板",
@@ -1812,7 +1855,7 @@ final class PluginSupervisor {
             embed: spec.resolvedEmbedMode,
             buttonTitle: clip(spec.buttonTitle, 20),
             items: sanitizedItems,
-            spec: spec.spec.map { sanitizeCardSpec($0) }
+            spec: spec.spec.map { sanitizeCardSpec($0, maxItems: Self.maxPanelItems, context: "ui.panel.spec", pluginId: pluginId) }
         )
     }
 
@@ -1993,6 +2036,20 @@ final class PluginSupervisor {
         var entries: [String: EldenPluginRuntimeEntry] = [:]
         for plugin in discoveredAll {
             if let m = managed[plugin.id] {
+                let exportedPanelSpec: EldenPluginCardSpec?
+                if let nested = m.panelSpec?.spec, !nested.items.isEmpty {
+                    exportedPanelSpec = nested
+                } else if let panel = m.panelSpec, let topItems = panel.items, !topItems.isEmpty {
+                    let fallbackTitle = (panel.subtitle?.isEmpty == false) ? panel.subtitle! : panel.title
+                    exportedPanelSpec = EldenPluginCardSpec(
+                        title: fallbackTitle,
+                        symbol: panel.symbol,
+                        placement: "plugins_page",
+                        items: topItems
+                    )
+                } else {
+                    exportedPanelSpec = m.panelSpec?.spec
+                }
                 entries[plugin.id] = EldenPluginRuntimeEntry(
                     id: plugin.id,
                     state: m.state,
@@ -2005,7 +2062,7 @@ final class PluginSupervisor {
                     panelSymbol: m.panelSpec?.symbol,
                     panelMode: m.panelSpec?.resolvedMode.rawValue,
                     panelEmbedMode: m.panelSpec?.resolvedEmbedMode,
-                    panelSpec: m.panelSpec?.spec,
+                    panelSpec: exportedPanelSpec,
                     menubarItem: m.menubarItem,
                     diagnosticChecks: m.diagnosticChecks.isEmpty ? nil : m.diagnosticChecks,
                     lastHeartbeatAt: m.lastHeartbeatAt
@@ -2023,12 +2080,27 @@ final class PluginSupervisor {
             try JSONEncoder().encode(snap).write(to: runtimeFileURL, options: .atomic)
             let changed = entries.count != lastPublishedPlugins.count || entries.contains { id, entry in
                 let prior = lastPublishedPlugins[id]
-                return prior?.state != entry.state || prior?.panelTitle != entry.panelTitle || prior?.faultReason != entry.faultReason
+                return prior?.state != entry.state
+                    || prior?.pid != entry.pid
+                    || prior?.faultReason != entry.faultReason
+                    || prior?.statusBarText != entry.statusBarText
+                    || prior?.cardTitle != entry.cardTitle
+                    || prior?.panelTitle != entry.panelTitle
+                    || prior?.panelSubtitle != entry.panelSubtitle
+                    || prior?.panelSymbol != entry.panelSymbol
+                    || prior?.panelMode != entry.panelMode
+                    || prior?.panelEmbedMode != entry.panelEmbedMode
+                    || prior?.panelSpec != entry.panelSpec
+                    || prior?.menubarItem != entry.menubarItem
+                    || prior?.diagnosticChecks != entry.diagnosticChecks
             }
             lastPublishedPlugins = entries
-            if changed && runtimeSnapshotFileOverride == nil {
-                DistributedNotificationCenter.default().postNotificationName(
-                    EldenPluginPaths.runtimeChangedNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+            if changed {
+                onRuntimeChanged?()
+                if runtimeSnapshotFileOverride == nil {
+                    DistributedNotificationCenter.default().postNotificationName(
+                        EldenPluginPaths.runtimeChangedNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+                }
             }
         } catch {
             NSLog("[PluginSupervisor] runtime snapshot: %@", error.localizedDescription)

@@ -3160,17 +3160,38 @@ private struct InlinePluginPageView: View {
             }
         case "grid":
             if let buttons = uiItem.gridButtons, !buttons.isEmpty {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 8) {
-                    ForEach(buttons, id: \.id) { btn in
-                        Button {
-                            vm.dispatchInlinePluginAction(pluginId: item.id, actionId: btn.id, value: !(btn.active ?? false))
-                        } label: {
-                            Label(btn.title, systemImage: btn.symbol ?? "circle")
-                                .frame(maxWidth: .infinity)
+                let gridTitle = uiItem.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let gridSubtitle = uiItem.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                VStack(alignment: .leading, spacing: 6) {
+                    if !gridTitle.isEmpty || !gridSubtitle.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            if !gridTitle.isEmpty {
+                                HStack(spacing: 6) {
+                                    if let sym = uiItem.symbol, !sym.isEmpty {
+                                        Image(systemName: sym).foregroundStyle(.secondary)
+                                    }
+                                    Text(gridTitle).font(.subheadline.weight(.medium))
+                                }
+                            }
+                            if !gridSubtitle.isEmpty {
+                                Text(gridSubtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        .tint((btn.active ?? false) ? .accentColor : .secondary)
-                        .controlSize(.small)
+                    }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 8) {
+                        ForEach(buttons, id: \.id) { btn in
+                            Button {
+                                vm.dispatchInlinePluginAction(pluginId: item.id, actionId: btn.id, value: !(btn.active ?? false))
+                            } label: {
+                                Label(btn.title, systemImage: btn.symbol ?? "circle")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint((btn.active ?? false) ? .accentColor : .secondary)
+                            .controlSize(.small)
+                        }
                     }
                 }
             }

@@ -1285,6 +1285,222 @@ struct PluginSystemTestRunner {
             assertTrue(sup.panel(for: id) == nil)
             print("PASS: desktop bridge, panel launch, child cleanup, safe mode and disable")
         }.value
+
+        // Panel 32-item cap, card 12-item cap, truncation warnings, runtimeChanged on panelSpec diff, and top-level panel.items fallback
+        await Task { @MainActor in
+            let capBase = base.appendingPathComponent("panel_caps", isDirectory: true)
+            let capUser = capBase.appendingPathComponent("user", isDirectory: true)
+            let capEnvOut = capBase.appendingPathComponent("env.txt")
+            let capTrust = capBase.appendingPathComponent("trust.json")
+            let capRuntime = capBase.appendingPathComponent("runtime.json")
+            let capSock = URL(fileURLWithPath: "/tmp/elden-panel-caps-\(getpid()).sock")
+            defer {
+                try? FileManager.default.removeItem(at: capSock)
+                PluginSupervisor.truncationWarningHandler = nil
+            }
+            try! FileManager.default.createDirectory(at: capUser, withIntermediateDirectories: true)
+            let capScript = "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$ELDEN_PLUGIN_ID\" \"$ELDEN_PLUGIN_TOKEN\" \"$ELDEN_BROKER_SOCK\" > \"\(capEnvOut.path)\"\nsleep 15\n"
+            _ = makePlugin(root: capUser, folder: "panel_cap_plugin", id: "com.test.panelcaps", caps: ["ui.card", "ui.panel"], script: capScript)
+            let capDisc = EldenPluginDiscovery.discoverAll(builtinDir: adminDir, adminDir: adminDir, userDir: capUser)
+            assertEq(capDisc.count, 1)
+            var capStore = EldenPluginTrustStore()
+            capStore.approveAndEnable(capDisc[0])
+            try! capStore.save(to: capTrust)
+
+            var warnings: [String] = []
+            var runtimeChangedCount = 0
+            PluginSupervisor.truncationWarningHandler = { msg in warnings.append(msg) }
+
+            let supCap = PluginSupervisor()
+            supCap.builtinDirOverride = adminDir
+            supCap.adminDirOverride = adminDir
+            supCap.userDirOverride = capUser
+            supCap.trustStateFileOverride = capTrust
+            supCap.runtimeSnapshotFileOverride = capRuntime
+            supCap.socketURLOverride = capSock
+            supCap.onRuntimeChanged = { runtimeChangedCount += 1 }
+            supCap.start()
+            defer { supCap.stopAll() }
+
+            let envDeadline = Date().addingTimeInterval(3.0)
+            while !FileManager.default.fileExists(atPath: capEnvOut.path) && Date() < envDeadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            let envParts = (try! String(contentsOf: capEnvOut, encoding: .utf8))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(separator: "|").map(String.init)
+            assertEq(envParts.count, 3)
+
+            func makeGridButtons(_ count: Int, prefix: String) -> [[String: Any]] {
+                (0..<count).map { i in ["id": "\(prefix)_\(i)", "title": "预设\(i)"] }
+            }
+
+            // (a) 16-item sidebar_inline panel (modeled after volume-up/down + custom rows + act_perm + note) preserves all 16 items
+            let sixteenItems: [[String: Any]] = [
+                ["kind": "metric", "title": "状态", "value": "运行中"],
+                ["kind": "toggle", "id": "enabled", "title": "拦截音量键", "bool_value": true],
+                ["kind": "metric", "title": "长按阈值", "value": "400 ms"],
+                ["kind": "slider", "id": "long_press_ms", "title": "长按阈值", "double_value": 400.0, "min_value": 150.0, "max_value": 5000.0],
+                ["kind": "button", "id": "custom_long_press_ms", "title": "精确时长", "button_title": "输入…"],
+                ["kind": "metric", "title": "音量加", "value": "复制"],
+                ["kind": "segmented", "id": "edit_vol_up", "title": "手势", "options": ["单击", "长按"], "int_value": 0],
+                ["kind": "grid", "id": "presets_vol_up", "title": "音量加预设", "subtitle": "选择常用动作", "grid_buttons": makeGridButtons(8, prefix: "up")],
+                ["kind": "button", "id": "custom_vol_up", "title": "音量加自定义", "button_title": "自定义…"],
+                ["kind": "metric", "title": "音量减", "value": "粘贴"],
+                ["kind": "segmented", "id": "edit_vol_down", "title": "手势", "options": ["单击", "长按"], "int_value": 1],
+                ["kind": "grid", "id": "presets_vol_down", "title": "音量减预设", "grid_buttons": makeGridButtons(8, prefix: "down")],
+                ["kind": "button", "id": "custom_vol_down", "title": "音量减自定义", "button_title": "自定义…"],
+                ["kind": "metric", "title": "配置错误", "value": "无"],
+                ["kind": "button", "id": "act_perm", "title": "辅助功能授权", "button_title": "去授权"],
+                ["kind": "note", "title": "底部说明"],
+            ]
+
+            let fdCap = await Task.detached { () -> Int32 in
+                let fd = connectUnixSocket(capSock.path)
+                let h = rpcCall(fd, ["id": "h1", "method": "hello", "params": ["plugin_id": envParts[0], "token": envParts[1]]])
+                assertEq(h["ok"] as? Bool, true)
+                let p1 = rpcCall(fd, ["id": "p1", "method": "ui.panel.set", "params": [
+                    "title": "音量键快捷键",
+                    "subtitle": "16项布局测试",
+                    "symbol": "speaker.wave.2",
+                    "mode": "subpage",
+                    "embed": "sidebar_inline",
+                    "spec": [
+                        "title": "快捷配置",
+                        "placement": "plugins_page",
+                        "items": sixteenItems,
+                    ],
+                ]])
+                assertEq(p1["ok"] as? Bool, true)
+                return fd
+            }.value
+            defer { Darwin.close(fdCap) }
+
+            let snapDeadline1 = Date().addingTimeInterval(2.0)
+            while Date() < snapDeadline1 {
+                if let snap = EldenPluginRuntimeSnapshot.load(from: capRuntime),
+                   snap.plugins["com.test.panelcaps"]?.panelSpec?.items.count == 16 {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            let snap1 = EldenPluginRuntimeSnapshot.load(from: capRuntime)
+            let items1 = snap1?.plugins["com.test.panelcaps"]?.panelSpec?.items ?? []
+            assertEq(items1.count, 16, "sidebar_inline panel must preserve all 16 items without truncating at 12")
+            assertEq(items1[7].title, "音量加预设")
+            assertEq(items1[7].subtitle, "选择常用动作")
+            assertEq(items1[12].id, "custom_vol_down")
+            assertEq(items1[14].id, "act_perm")
+            assertEq(items1[15].kind, "note")
+            assertEq(warnings.count, 0, "16-item panel within 32-item cap must not emit truncation warnings")
+
+            // (d) Same panel title + changed spec.items must fire runtimeChanged and update plugin_runtime.json
+            let countBeforeUpdate = runtimeChangedCount
+            var updatedSixteen = sixteenItems
+            updatedSixteen[0] = ["kind": "metric", "title": "状态", "value": "已更新"]
+            await Task.detached {
+                let p2 = rpcCall(fdCap, ["id": "p2", "method": "ui.panel.set", "params": [
+                    "title": "音量键快捷键",
+                    "subtitle": "16项布局测试",
+                    "symbol": "speaker.wave.2",
+                    "mode": "subpage",
+                    "embed": "sidebar_inline",
+                    "spec": [
+                        "title": "快捷配置",
+                        "placement": "plugins_page",
+                        "items": updatedSixteen,
+                    ],
+                ]])
+                assertEq(p2["ok"] as? Bool, true)
+            }.value
+            let snapDeadline2 = Date().addingTimeInterval(2.0)
+            while Date() < snapDeadline2 {
+                if let snap = EldenPluginRuntimeSnapshot.load(from: capRuntime),
+                   snap.plugins["com.test.panelcaps"]?.panelSpec?.items.first?.value == "已更新" {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            let snap2 = EldenPluginRuntimeSnapshot.load(from: capRuntime)
+            assertEq(snap2?.plugins["com.test.panelcaps"]?.panelSpec?.items.first?.value, "已更新")
+            assertTrue(runtimeChangedCount > countBeforeUpdate, "updating panelSpec items with same title must emit runtimeChanged")
+
+            // (b) Panel with >32 items (36), grid >8 buttons (10), segmented >5 options (7) clamps and logs warnings
+            warnings.removeAll()
+            var overPanelItems: [[String: Any]] = (0..<34).map { i in
+                ["kind": "metric", "title": "项\(i)", "value": "\(i)"]
+            }
+            overPanelItems.insert(["kind": "grid", "id": "big_grid", "grid_buttons": makeGridButtons(10, prefix: "g")], at: 0)
+            overPanelItems.insert(["kind": "segmented", "id": "big_seg", "title": "多段", "options": ["0", "1", "2", "3", "4", "5", "6"]], at: 1)
+            await Task.detached {
+                let p3 = rpcCall(fdCap, ["id": "p3", "method": "ui.panel.set", "params": [
+                    "title": "音量键快捷键",
+                    "mode": "subpage",
+                    "embed": "sidebar_inline",
+                    "spec": ["title": "超限面板", "items": overPanelItems],
+                ]])
+                assertEq(p3["ok"] as? Bool, true)
+            }.value
+            let snapDeadline3 = Date().addingTimeInterval(2.0)
+            while Date() < snapDeadline3 {
+                if let snap = EldenPluginRuntimeSnapshot.load(from: capRuntime),
+                   snap.plugins["com.test.panelcaps"]?.panelSpec?.title == "超限面板" {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            let snap3 = EldenPluginRuntimeSnapshot.load(from: capRuntime)
+            let items3 = snap3?.plugins["com.test.panelcaps"]?.panelSpec?.items ?? []
+            assertEq(items3.count, 32, "panel spec items must clamp at 32")
+            assertEq(items3[0].gridButtons?.count, 8, "grid_buttons must clamp at 8")
+            assertEq(items3[1].options?.count, 5, "segmented options must clamp at 5")
+            assertTrue(warnings.contains(where: { $0.contains("com.test.panelcaps") && $0.contains("ui.panel.spec.items") && $0.contains("36 -> 32") }))
+            assertTrue(warnings.contains(where: { $0.contains("com.test.panelcaps") && $0.contains("grid_buttons") && $0.contains("10 -> 8") }))
+            assertTrue(warnings.contains(where: { $0.contains("com.test.panelcaps") && $0.contains("options") && $0.contains("7 -> 5") }))
+
+            // (c) ui.card.set still clamps at 12 and logs a truncation warning
+            warnings.removeAll()
+            let fifteenCardItems: [[String: Any]] = (0..<15).map { i in
+                ["kind": "metric", "title": "卡\(i)", "value": "\(i)"]
+            }
+            await Task.detached {
+                let c1 = rpcCall(fdCap, ["id": "c1", "method": "ui.card.set", "params": [
+                    "title": "紧凑卡片",
+                    "placement": "home",
+                    "items": fifteenCardItems,
+                ]])
+                assertEq(c1["ok"] as? Bool, true)
+            }.value
+            assertEq(supCap.cards(for: .home).first?.spec.items.count, 12, "compact ui.card.set must stay capped at 12")
+            assertTrue(warnings.contains(where: { $0.contains("com.test.panelcaps") && $0.contains("ui.card.items") && $0.contains("15 -> 12") }))
+
+            // (e) Top-level panel.items fallback (no nested spec) exports to plugin_runtime.json with up to 32 items
+            warnings.removeAll()
+            await Task.detached {
+                let p4 = rpcCall(fdCap, ["id": "p4", "method": "ui.panel.set", "params": [
+                    "title": "顶层项面板",
+                    "subtitle": "兼容顶层 items",
+                    "mode": "subpage",
+                    "embed": "sidebar_inline",
+                    "items": sixteenItems,
+                ]])
+                assertEq(p4["ok"] as? Bool, true)
+            }.value
+            let snapDeadline4 = Date().addingTimeInterval(2.0)
+            while Date() < snapDeadline4 {
+                if let snap = EldenPluginRuntimeSnapshot.load(from: capRuntime),
+                   snap.plugins["com.test.panelcaps"]?.panelTitle == "顶层项面板" {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            let snap4 = EldenPluginRuntimeSnapshot.load(from: capRuntime)
+            let fallbackSpec = snap4?.plugins["com.test.panelcaps"]?.panelSpec
+            assertEq(fallbackSpec?.items.count, 16, "top-level panel.items fallback must export all 16 items to runtime snapshot")
+            assertEq(fallbackSpec?.title, "兼容顶层 items")
+            assertEq(warnings.count, 0)
+            print("PASS: panel 32-item cap, card 12-item cap, truncation warnings, runtimeChanged on panelSpec diff, and top-level panel.items fallback")
+        }.value
         print("PASS: Protocol v1+v2+v2.1 plugin discovery, .eldenpack security, automation engine, IME proxy, and Broker v2.1")
     }
 }

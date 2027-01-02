@@ -83,9 +83,9 @@
 |---|---|---|---|
 | `telemetry.read` | 低 | `telemetry.get` / `telemetry.update` | 只读获取电量、功耗、温度、刷新率等遥测 |
 | `ui.statusbar` | 低 | `ui.statusbar.set` | 状态栏短文本/图标 |
-| `ui.card` | 低 | `ui.card.set` / `ui.action` | 声明式 UI v2 卡片（`metric`/`toggle`/`segmented`/`button`/`note`/`slider`/`ring`/`sparkline`/`grid`，支持 `1x1`/`2x1`/`2x2`/`full`） |
+| `ui.card` | 低 | `ui.card.set` / `ui.action` | 声明式 UI v2 卡片（`metric`/`toggle`/`segmented`/`button`/`note`/`slider`/`ring`/`sparkline`/`grid`，支持 `1x1`/`2x1`/`2x2`/`full`，单卡片上限 12 项） |
 | `ui.overlay` | 低 | `ui.overlay.show` | 调用宿主无焦点悬浮提示（自动应用当前 `overlay.theme`） |
-| `ui.panel` | 低 | `ui.panel.set` / `ui.panel.open` | 注册专属二级页或独立窗口入口 |
+| `ui.panel` | 低 | `ui.panel.set` / `ui.panel.open` | 注册专属二级页、侧栏内联页（`embed: "sidebar_inline"`）或独立窗口入口（面板控件上限 32 项） |
 | `hardware.haptic` | 低 | `hardware.haptic.trigger` | 触发双线性马达震动（受频控保护） |
 | `display.observe` | 低 | `display.get` / `display.subscribe` / `display.changed` | 只读订阅多屏分辨率、缩放与旋转角度 |
 | `focus.observe` | 中 | `focus.get` / `focus.subscribe` / `focus.changed` | 只读订阅输入框状态、`secure_input` 与矩形区域（绝不回传输入内容） |
@@ -163,7 +163,8 @@ python3 scripts/pack_eldenpack.py plugins/examples/theme-transparent-demo \
    - `keyboard.shortcuts`（`layout_pack`）：零代码快捷键组合方案（与用户个人快捷键只读叠加，不覆写用户配置）
    - `automation.profile`（`layout_pack`）：零代码场景自动化规则包（`trigger` 支持 `front_app_bundles`、`external_display_connected`、`on_ac_power`、`hour_start`/`hour_end`；`actions` 仅限白名单 `op`；上升沿去重 + 2s 冷却 + 安全模式禁用）
    - `menubar.widget`（`widget`/`extension`）：顶部菜单栏多槽位小组件（最多同时显示 4 个，经 `ui.menubar.set` / `ui.set_menubar` 2 Hz 限频推送）
-   - `center.page`（`widget`/`extension`）：`EldenCenter` 左侧栏内联插件页（在 `ui.panel.set` 中指定 `"embed": "sidebar_inline"` 与 `"spec"` 声明式卡片）
+   - `center.page`（`widget`/`extension`）：`EldenCenter` 左侧栏内联插件页（在 `ui.panel.set` 中指定 `"embed": "sidebar_inline"` 与 `"spec"` 声明式卡片；若仅传顶层 `"items"` 宿主也会自动导出至运行时快照）
+   - **声明式 UI 上限与截断日志**：紧凑卡片（`ui.card.set`）最多 **12** 项；独立二级页与侧栏内联页（`ui.panel.set` / `ui.set_panel`）最多 **32** 项；单个 `grid` 最多 **8** 个 `grid_buttons`（非空 `title`/`subtitle` 会在按钮网格上方渲染分组标题）；`segmented` 最多 **5** 个 `options`；`sparkline` 最多 **32** 个采样点。超出上限时 Broker 会钳制并在日志输出 `[PluginSupervisor] truncated ...` 告警（不再静默截断）。
    - `slot.keyboard.ime`（`slot_provider`）：可替换输入法候选引擎（需 `ime.compose` 能力；经宿主 `ime.compose` Unix socket 代理，120ms 超时自动回退；**密码框物理隔离**，绝不透传按键串）
 2. **新增 Broker RPC**：
    - `hardware.haptic.pulse`（复用 `hardware.haptic` 能力，8/s 令牌桶，预设 `click` / `tick` / `confirm` / `warn`）
