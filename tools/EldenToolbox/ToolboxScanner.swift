@@ -405,10 +405,11 @@ enum ToolboxScanner {
                 detail: {
                     if !unlockInstalled { return "未安装" }
                     if unlock != .running { return "解锁服务：\(unlock.rawValue)" }
-                    if unlockSnap?.authdbEnabled == true {
+                    guard let enabled = unlockSnap?.authdbEnabled else { return "登录窗口状态待确认" }
+                    if enabled {
                         return "已接管系统锁屏" + (faceInstalled ? " · 含离线人脸组件" : "")
                     }
-                    return "已安装但尚未接管系统锁屏（当前仍走原生）"
+                    return "使用 macOS 原生锁屏"
                 }(),
                 primaryPath: unlockUIHostedByCenter ? centerAppPath : "/Applications/EldenUnlock.app",
                 extras: [

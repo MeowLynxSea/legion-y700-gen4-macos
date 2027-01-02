@@ -69,13 +69,43 @@ fi
 CONSOLE_BAK="$BACKUP_DIR/system.login.console.plist"
 SCREENSAVER_BAK="$BACKUP_DIR/system.login.screensaver.plist"
 
-if [ ! -f "$CONSOLE_BAK" ] || [ ! -f "$SCREENSAVER_BAK" ]; then
+# Remain usable when the daemon and CLI are absent. Serialize with their
+# login-provider changes and delayed touch-window visibility callbacks.
+exec 9<>/var/run/org.elden.unlock.login.lock
+/usr/bin/lockf 9
+native_login() {
+  local mechanisms
+  mechanisms=$(security authorizationdb read system.login.console | plutil -extract mechanisms json -o - -) || return 1
+  [[ "$mechanisms" == *'"loginwindow:login"'* && "$mechanisms" != *'"EldenUnlockPlugin:pin"'* ]]
+}
+
+if [ -f "$CONSOLE_BAK" ] && [ -f "$SCREENSAVER_BAK" ]; then
+  security authorizationdb write system.login.console < "$CONSOLE_BAK"
+  security authorizationdb write system.login.screensaver < "$SCREENSAVER_BAK"
+elif ! native_login; then
   echo "FAIL: Missing backup plists in $BACKUP_DIR" >&2
   exit 1
 fi
 
-security authorizationdb write system.login.console < "$CONSOLE_BAK"
-security authorizationdb write system.login.screensaver < "$SCREENSAVER_BAK"
+keyboard_available() {
+  case "$1" in ""|0|2) return 0 ;; *) return 1 ;; esac
+}
+if ! native_login; then
+  echo "FAIL: Native login did not become active" >&2
+  exit 1
+fi
+
+login=/Library/Preferences/com.apple.loginwindow
+root_access=com.apple.universalaccess
+login_type=$(defaults export "$login" - 2>/dev/null | plutil -extract accessibilitySettings.AssistiveControlType raw -o - - 2>/dev/null || true)
+root_type=$(defaults read "$root_access" AssistiveControlType 2>/dev/null || true)
+if keyboard_available "$login_type" && keyboard_available "$root_type"; then
+  defaults write "$login" accessibilitySettings -dict-add virtualKeyboardOnOff -bool true AssistiveControlType -int 2
+  defaults write "$root_access" virtualKeyboardOnOff -bool true
+  defaults write "$root_access" virtualKeyboardEnabledByAccessibility -bool true
+  defaults write "$root_access" AssistiveControlType -int 2
+fi
+/usr/bin/notifyutil -p org.elden.unlock.authdb.changed
 
 if [ "$KEEP_PLUGIN" -eq 0 ]; then
   rm -rf "$PLUGIN_DIR/EldenUnlockPlugin.bundle"

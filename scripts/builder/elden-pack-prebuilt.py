@@ -581,13 +581,19 @@ def _scan_unixnu_android_sdam_arm64(data: bytes) -> dict[str, bool]:
     }
 
 
-def _verify_elden_unixnu_efi(data: bytes, violations: list[str], *, require_current: bool = False) -> None:
+def _verify_elden_unixnu_efi(data: bytes, violations: list[str], *, require_current: bool = False,
+                             require_prefs: bool = False) -> None:
     """Check board and Android support, plus the current menu contract for new releases."""
     if HOST_PATH_RE.search(data):
         violations.append("UniXNU.efi: embeds build-host personal path")
     if require_current and (b"remember_last\0" not in data or b"Menu last-os write failed" not in data):
         violations.append(
             "UniXNU.efi: missing remember_last config reader or last-OS writer, "
+            "rebuild the Elden boot manager with the current firmware patch"
+        )
+    if require_prefs and (b"Menu prefs loaded" not in data or b"Menu prefs verified" not in data):
+        violations.append(
+            "UniXNU.efi: missing menu preferences load or write verification, "
             "rebuild the Elden boot manager with the current firmware patch"
         )
     if ERHAI_RAMOOPS_BASE_U64 in data or ERHAI_RAMOOPS_CONSOLE_U64 in data:
@@ -631,7 +637,7 @@ def _verify_elden_unixnu_efi(data: bytes, violations: list[str], *, require_curr
         )
 
 
-def _select_unixnu_efi(out: Path, *, require_current: bool) -> Path:
+def _select_unixnu_efi(out: Path, *, require_current: bool, require_prefs: bool = False) -> Path:
     # A cached elden-release menu can predate the firmware just built in $OUT.
     rejected = []
     for path in (out / "elden-release/UniXNU.efi", out / "UniXNU.efi"):
@@ -640,7 +646,7 @@ def _select_unixnu_efi(out: Path, *, require_current: bool) -> Path:
         if not require_current:
             return path
         issues = []
-        _verify_elden_unixnu_efi(path.read_bytes(), issues, require_current=True)
+        _verify_elden_unixnu_efi(path.read_bytes(), issues, require_current=True, require_prefs=require_prefs)
         if not issues:
             return path
         rejected.append(f"{path.relative_to(out)}: " + ", ".join(issues))
@@ -726,11 +732,17 @@ DRIVER_MARKERS = (
     ("Sm8750Policy", "Sm8750Policy.o", b"sm8750_policy_sleep_cancel", "safe sleep cancellation"),
     ("Sm8750Policy", "Sm8750Policy.o", b"sm8750-policy-display-sleep-request", "display sleep request sequence"),
 )
+DRIVER_MARKERS_V11 = (
+    ("NativeGopDisplay", "NativeGopDisplay.o", b"scanout rect", "display mirroring scanout rect"),
+    ("ErhaiTouch", "Nt36536.o", b"EldenPen: event service displayUUID", "pen event service displayUUID"),
+    ("ErhaiTouch", "Nt36536.o", b"EldenPen: HID startup retry failed", "pen startup retry"),
+)
 
 
-def check_driver_objects(modules, read_object) -> list[str]:
+def check_driver_objects(modules, read_object, *, require_v11: bool = False) -> list[str]:
     issues = []
-    for module, name, marker, feature in DRIVER_MARKERS:
+    markers = DRIVER_MARKERS + DRIVER_MARKERS_V11 if require_v11 else DRIVER_MARKERS
+    for module, name, marker, feature in markers:
         if module not in modules:
             continue
         path = f"native-kexts/{module}/{name}"
@@ -842,10 +854,11 @@ def pack_prebuilt(
 
     upstream_version = (repo / "VERSION").read_text().strip() if (repo / "VERSION").is_file() else "0.17.0"
     current_release = upstream_version.startswith("1.") and not reuse_verified_base
+    require_v11 = current_release and upstream_version.startswith("1.1.")
     if upstream_version.startswith("1."):
         # A paired NPU build retains the verified base release's menu and sleep driver.
         checked = [m for m in modules if m != "Sm8750Policy"] if reuse_verified_base else modules
-        issues = check_driver_objects(checked, lambda path: (out / path).read_bytes())
+        issues = check_driver_objects(checked, lambda path: (out / path).read_bytes(), require_v11=require_v11)
         if issues:
             raise ValueError("Stale kernel drivers:\n  - " + "\n  - ".join(issues))
 
@@ -862,7 +875,7 @@ def pack_prebuilt(
     if not shim_src.is_file():
         shim_src = out / "boot-inputs/esp-shim.bin"
     abl_dtb_src = out / "boot-inputs/erhai-abl.dtb"
-    unixnu_src = _select_unixnu_efi(out, require_current=current_release)
+    unixnu_src = _select_unixnu_efi(out, require_current=current_release, require_prefs=require_v11)
 
     required_boot = [
         ("erhai-esp.fd", fd_src, 0o644),
@@ -1223,6 +1236,7 @@ def verify_prebuilt_dist(dist: Path, cfg: dict, *, require_current_drivers: bool
     banned_mods = set(cfg.get("modules", {}).get("banned_module_names", []))
     require_aw = bool(manifest.get("require_elden_aw88461", False))
     manifest_mods = set(manifest.get("modules", ()))
+    require_v11 = require_current_drivers and str(manifest.get("upstream_version", "")).startswith("1.1.")
 
     saw_kernel = False
     saw_aw88461 = False
@@ -1289,7 +1303,7 @@ def verify_prebuilt_dist(dist: Path, cfg: dict, *, require_current_drivers: bool
                             return obj.read()
 
                     modules = cfg.get("profiles", {}).get(manifest.get("profile"), {}).get("modules", manifest_mods)
-                    violations.extend(check_driver_objects(modules, read_object))
+                    violations.extend(check_driver_objects(modules, read_object, require_v11=require_v11))
                 for member in tar.getmembers():
                     rel = PurePosixPath(member.name)
                     if rel.is_absolute() or ".." in rel.parts or not rel.parts:
@@ -1360,7 +1374,8 @@ def verify_prebuilt_dist(dist: Path, cfg: dict, *, require_current_drivers: bool
                     elif member.name == "UniXNU.efi":
                         saw_unixnu = True
                         udata = fobj.read()
-                        _verify_elden_unixnu_efi(udata, violations, require_current=require_current_drivers)
+                        _verify_elden_unixnu_efi(udata, violations, require_current=require_current_drivers,
+                                                 require_prefs=require_v11)
                     elif member.name == "boot-inputs/erhai-hw.dtb":
                         saw_hw_dtb = True
                         ddata = fobj.read()
@@ -1550,7 +1565,7 @@ def main() -> int:
     p_ver.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     p_ver.add_argument("--toolkit-dir", type=Path, help="Compare the toolkit tarball, standalone ZIP and factory app")
     p_ver.add_argument("--require-current-drivers", action="store_true",
-                       help="Check the v1 boot menu, sleep, display, audio, Bluetooth, Wi-Fi and AirLink objects before release")
+                       help="Check the v1 boot menu, sleep, display, pen, audio, Bluetooth, Wi-Fi and AirLink objects before release")
     p_ver.add_argument("--for-install", action="store_true",
                        help="Check an existing download for installation, excluding utilities discarded during hydration")
 

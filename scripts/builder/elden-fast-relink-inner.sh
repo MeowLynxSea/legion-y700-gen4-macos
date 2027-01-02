@@ -21,6 +21,7 @@ jobs = os.environ.get("JOBS", "8")
 
 # 1. Sync TB322FC installer modules, scripts, configs, multiboot, prebuilt.sha256, /init, and erhai-net
 bld.stage_elden_runtime_files(root, elden_repo)
+bld.stage_assembly_release(root, up_repo, elden_repo, version, release_url)
 # Sync erhai-net (upstream v1.1.0 PSK quoting fix + Elden clock sync & Wi-Fi resilience patches);
 # keep Elden-adapted bin/installer-device untouched.
 erhai_net_dst = root / "bin/erhai-net"
@@ -101,7 +102,7 @@ for needed in re.findall(r"\(NEEDED\)\s+Shared library: \[([^]]+)\]", rep):
     assert (libs_dir / needed).exists(), f"Missing shared lib in initramfs: {needed}"
 print("PASS ✅ ELF audit on erhai-installer-ui", flush=True)
 
-# 4. Sync etc/erhai-installer.json and opt/erhai/release.json
+# 4. Sync etc/erhai-installer.json
 kernel_raw = Path("/work/Image-v2").read_bytes()
 dtb_raw = Path("/work/sm8750-lenovo-elden.dtb").read_bytes()
 (root / "etc/erhai-installer.json").write_text(
@@ -117,12 +118,6 @@ dtb_raw = Path("/work/sm8750-lenovo-elden.dtb").read_bytes()
     ) + "\n",
     encoding="utf-8",
 )
-rel_path = root / "opt/erhai/release.json"
-if rel_path.is_file():
-    rel = json.loads(rel_path.read_text(encoding="utf-8"))
-    rel["version"] = version
-    rel["assets"] = release_url
-    rel_path.write_text(json.dumps(rel, indent=2) + "\n", encoding="utf-8")
 
 # 5. Mandatory pre-pack gates
 errs = bld.audit_initramfs_compliance(root, require_public_aosp_testkey=True)
@@ -244,6 +239,7 @@ mods = [m for m in os.environ.get("MOD_LIST", "").split(",") if m]
 meta = {
     "board": "elden",
     "version": os.environ["VERSION"],
+    "revision": os.environ["PROJECT_REVISION"],
     "kernel_raw_bytes": len(kernel_raw),
     "kernel_gz_bytes": len(kernel_gz),
     "kernel_sha256": hashlib.sha256(kernel_raw).hexdigest(),

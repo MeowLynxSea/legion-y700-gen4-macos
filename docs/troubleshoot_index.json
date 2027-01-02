@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 241,
+    "total": 248,
     "troubleshooting": 38,
-    "pitfalls": 180,
+    "pitfalls": 187,
     "playbook": 23
   },
   "entries": [
@@ -5187,7 +5187,7 @@
       "section": "#180",
       "anchor": "",
       "start_line": 2525,
-      "end_line": 2537,
+      "end_line": 2538,
       "title": "Pitfall #180 [P1] toolkit_download_quarantine",
       "display_title": "toolkit_download_quarantine",
       "severity": "P1",
@@ -5201,6 +5201,163 @@
         "clear_installed_quarantine"
       ],
       "excerpt": "A downloaded toolkit can transfer com.apple.quarantine to installed executables and launchd plists. Clear it on installed Elden files before launch. Recover unloaded jobs without replacing the plist inode or enabling disabled services."
+    },
+    {
+      "id": "pitfall:181",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#181",
+      "anchor": "",
+      "start_line": 2540,
+      "end_line": 2551,
+      "title": "Pitfall #181 [P1] boot_menu_preferences",
+      "display_title": "boot_menu_preferences",
+      "severity": "P1",
+      "subsystem": "boot_menu_preferences",
+      "pitfalls": [
+        181
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "boot_menu_preferences"
+      ],
+      "excerpt": "The embedded UFS loader mounts the ESP read-only. Save menu preferences to two alternating, verified records in macos_nvram and load them before choosing the last OS or a one-shot target. A changed unixnu.toml takes precedence."
+    },
+    {
+      "id": "pitfall:182",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#182",
+      "anchor": "",
+      "start_line": 2553,
+      "end_line": 2566,
+      "title": "Pitfall #182 [P1] mirrored_scanout_and_pen",
+      "display_title": "mirrored_scanout_and_pen",
+      "severity": "P1",
+      "subsystem": "mirrored_scanout_and_pen",
+      "pitfalls": [
+        182
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "mirrored_scanout_and_pen"
+      ],
+      "excerpt": "Validate a mirrored scanout against the active output mode to avoid stretching the desktop relative to the cursor. Bind pen HID and its event service to the internal display across reconnects. Retry transient pen startup failure once witho…"
+    },
+    {
+      "id": "pitfall:183",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#183",
+      "anchor": "",
+      "start_line": 2568,
+      "end_line": 2580,
+      "title": "Pitfall #183 [P1] native_lock_keyboard",
+      "display_title": "native_lock_keyboard",
+      "severity": "P1",
+      "subsystem": "native_lock_keyboard",
+      "pitfalls": [
+        183
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "native_lock_keyboard",
+        "assert(!native.needsLoginWindow(explicitLock: false, screenLocked: false))"
+      ],
+      "excerpt": "A native lock can leave a tablet without a password keyboard before PIN setup or after touch login is disabled. Seed both sessions, restore the LoginWindow keyboard for native login and only switch an idle native session after a confirmed…"
+    },
+    {
+      "id": "pitfall:184",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#184",
+      "anchor": "",
+      "start_line": 2582,
+      "end_line": 2593,
+      "title": "Pitfall #184 [P2] gesture_strip_dock",
+      "display_title": "gesture_strip_dock",
+      "severity": "P2",
+      "subsystem": "gesture_strip_dock",
+      "pitfalls": [
+        184
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "gesture_strip_dock",
+        "Dock restores the prior auto-hide preference",
+        "dock.setActive(false)"
+      ],
+      "excerpt": "CoreDock saves automatic hiding across processes. Restore the user's prior Dock setting when the strip stops managing the screen and cancel delayed reveals and Finder checks."
+    },
+    {
+      "id": "pitfall:185",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#185",
+      "anchor": "",
+      "start_line": 2595,
+      "end_line": 2610,
+      "title": "Pitfall #185 [P1] installer_auto_mirror",
+      "display_title": "installer_auto_mirror",
+      "severity": "P1",
+      "subsystem": "installer_auto_mirror",
+      "pitfalls": [
+        185
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "installer_auto_mirror"
+      ],
+      "excerpt": "Pin automatic downloads to the GitHub release checksums even if a faster mirror serves an older copy of the same tag. Keep upstream Git off the asset-only mirror, retry slow routes after other sources fail and bound probe time at CLI exit."
+    },
+    {
+      "id": "pitfall:186",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#186",
+      "anchor": "",
+      "start_line": 2612,
+      "end_line": 2631,
+      "title": "Pitfall #186 [P1] internal_display_consumers",
+      "display_title": "internal_display_consumers",
+      "severity": "P1",
+      "subsystem": "internal_display_consumers",
+      "pitfalls": [
+        186
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "internal_display_consumers"
+      ],
+      "excerpt": "A persistent DP service may enumerate first even without a monitor. Select the internal panel by its power message marker and role, use its actual power state for authentication, and observe property changes for blank and wake."
+    },
+    {
+      "id": "pitfall:187",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#187",
+      "anchor": "",
+      "start_line": 2633,
+      "end_line": 2643,
+      "title": "Pitfall #187 [P1] installer_cached_assembly",
+      "display_title": "installer_cached_assembly",
+      "severity": "P1",
+      "subsystem": "installer_cached_assembly",
+      "pitfalls": [
+        187
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "installer_cached_assembly"
+      ],
+      "excerpt": "Rebuild the allowlisted assembly tree and release metadata when relinking cached installer images. Otherwise an updated installer may seed an older system without the login keyboard."
     },
     {
       "id": "playbook:playbook",

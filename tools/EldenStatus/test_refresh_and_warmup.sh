@@ -244,7 +244,7 @@ do {
 }
 print("PASS battery hysteresis, thermal dwell, idle touch, DPU retries and wake convergence")
 TEST
-swiftc "$tmp/main.swift" -framework CoreGraphics -framework Foundation -framework IOKit -o "$tmp/test_refresh"
+swiftc -import-objc-header EldenStatusBridge.h "$tmp/main.swift" -framework CoreGraphics -framework Foundation -framework IOKit -o "$tmp/test_refresh"
 "$tmp/test_refresh"
 
 # 2. Test ShaderWarmupLedger (narrow key, warm skip, crash quarantine, compiler-key reset, force)

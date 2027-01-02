@@ -81,6 +81,7 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     -framework Foundation -framework OpenDirectory -framework Security -framework IOKit -framework SystemConfiguration \
     -o "$OUT_DIR/test_unlock_daemon"
   "$OUT_DIR/test_unlock_daemon"
+  bash "$SCRIPT_DIR/tests/test_restore_authdb.sh"
   clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$SCRIPT_DIR" "$SCRIPT_DIR/tests/test_display_state.mm" -framework Foundation \
     -o "$OUT_DIR/test_display_state"

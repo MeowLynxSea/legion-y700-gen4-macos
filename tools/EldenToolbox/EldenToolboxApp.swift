@@ -577,7 +577,7 @@ final class ToolboxViewModel: ObservableObject {
     }
 
     enum PermissionFilter: String, CaseIterable, Identifiable {
-        case ungrantedOnly = "未授权与待调整"
+        case ungrantedOnly = "待处理与可选"
         case all = "全部权限"
         var id: String { rawValue }
     }
@@ -1439,7 +1439,7 @@ private struct OverviewPage: View {
                             .font(.title2.bold())
                         Text(snap.actionRequiredPermissions.isEmpty
                              ? "已安装组件所需的权限已开启。"
-                             : "部分功能（如悬浮键盘自动弹出、触控板指针控制或触控锁屏）尚未完成授权，点击右侧按钮可逐项快速调整。")
+                             : "请查看需要授权或修复的项目。")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -1475,11 +1475,26 @@ private struct OverviewPage: View {
                     )
                     StatCard(
                         title: "触控锁屏",
-                        value: snap.unlockStatus?.authdbEnabled == true ? "已接管" : "原生锁屏",
+                        value: snap.unlockStatus?.lockScreenText ?? "待确认",
                         symbol: "lock.ipad",
-                        tint: snap.unlockStatus?.authdbEnabled == true ? .green : .orange
+                        tint: snap.unlockStatus?.ok == true && snap.unlockStatus?.authdbEnabled == true ? .green : .secondary
                     )
                 }
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("开机自动登录：\(snap.unlockStatus?.autoLoginText ?? "待确认")").font(.headline)
+                        Text("在「用户与群组」设置开机自动登录，在「锁定屏幕」设置唤醒后何时需要密码。启用触控锁屏会关闭开机自动登录。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Button("用户与群组") { ToolboxScanner.openTarget(.usersGroups) }
+                    Button("锁定屏幕") { ToolboxScanner.openTarget(.lockScreen) }
+                }
+                .padding(14)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                 // System Update direct entry card (fulfills Release Notes "打开 EldenCenter → 系统更新")
                 HStack(alignment: .center, spacing: 14) {
@@ -1517,7 +1532,7 @@ private struct OverviewPage: View {
                         QuickActionButton(title: "解锁设置", subtitle: "PIN / 手势 / 人脸 / 锁屏开关", symbol: "lock.ipad", tint: .teal) {
                             vm.openUnlockSettings()
                         }
-                        QuickActionButton(title: "未授权调整", subtitle: "逐项检查并直达系统设置", symbol: "checkmark.shield", tint: .orange) {
+                        QuickActionButton(title: "权限与可选功能", subtitle: "逐项检查并直达系统设置", symbol: "checkmark.shield", tint: .orange) {
                             vm.permissionFilter = .ungrantedOnly
                             vm.selectedSection = .permissions
                         }
@@ -1616,14 +1631,14 @@ private struct PermissionsPage: View {
                 Text("权限与授权").font(.title3.bold())
                 Spacer()
                 Picker("筛选", selection: $vm.permissionFilter) {
-                    Text("未授权 (\(snap.unauthorizedOrOptionalPermissions.count))")
+                    Text("\(ToolboxViewModel.PermissionFilter.ungrantedOnly.rawValue) (\(snap.unauthorizedOrOptionalPermissions.count))")
                         .tag(ToolboxViewModel.PermissionFilter.ungrantedOnly)
                     Text("全部 (\(snap.permissions.count))")
                         .tag(ToolboxViewModel.PermissionFilter.all)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 220)
+                .frame(width: 260)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)

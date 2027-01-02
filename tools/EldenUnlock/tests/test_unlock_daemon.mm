@@ -1,9 +1,39 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Exercise the real request dispatcher in-process, without starting the
 // daemon, changing system preferences, or using the host's login account.
-#include "Authorization/AdminPolicy.h"
-#include "../../EldenLockSwitch.h"
+#import <Foundation/Foundation.h>
 #include <cassert>
+#include <libproc.h>
+#include <unistd.h>
+
+static NSMutableDictionary *loginPrefs, *rootPrefs;
+static uid_t testUID;
+static unsigned processChecks;
+static NSMutableDictionary *preferences(CFStringRef domain, CFStringRef user, CFStringRef host) {
+    assert(host == kCFPreferencesAnyHost);
+    if (CFEqual(domain, CFSTR("com.apple.loginwindow"))) {
+        assert(user == kCFPreferencesAnyUser);
+        return loginPrefs;
+    }
+    assert(CFEqual(domain, CFSTR("com.apple.universalaccess")));
+    assert(user == kCFPreferencesCurrentUser && testUID == 0);
+    return rootPrefs;
+}
+
+#define getuid() testUID
+#define geteuid() testUID
+#define proc_listallpids(...) (++processChecks, 0)
+#define CFPreferencesSynchronize(...) (preferences(__VA_ARGS__) != nil)
+#define CFPreferencesCopyValue(key, ...) CFBridgingRetain(preferences(__VA_ARGS__)[(__bridge NSString *)(key)])
+#define CFPreferencesSetValue(key, value, ...) preferences(__VA_ARGS__)[(__bridge NSString *)(key)] = (__bridge id)(value)
+#include "Authorization/AdminPolicy.h"
+#undef getuid
+#undef geteuid
+#undef proc_listallpids
+#undef CFPreferencesSynchronize
+#undef CFPreferencesCopyValue
+#undef CFPreferencesSetValue
+#include "../../EldenLockSwitch.h"
 
 static EldenLockTransition phase{};
 static unsigned writes = 0;
@@ -18,6 +48,9 @@ static bool capturePhase(const char *path, const std::string &text, mode_t mode,
     return true;
 }
 
+static auto testConsoleLogin = elden_unlock_sys::ConsoleLogin::unknown;
+#define consoleLogin() testConsoleLogin
+#define getAutoLoginUser(user) false
 #define main unusedUnlockDaemonMain
 #define writeTextFileAtomic capturePhase
 #define suppressLoginWindowAssistiveKeyboard() (++keyboardCalls)
@@ -28,6 +61,8 @@ static bool capturePhase(const char *path, const std::string &text, mode_t mode,
 #define isAutoLoginEnabled() false
 #define hasBootAutoLoginMarker() false
 #include "../elden-unlockd.mm"
+#undef consoleLogin
+#undef getAutoLoginUser
 #undef main
 #undef writeTextFileAtomic
 #undef suppressLoginWindowAssistiveKeyboard
@@ -61,7 +96,68 @@ static void expect(const std::string &command, unsigned epoch, unsigned attempt 
     assert(json_detail::findJsonBool(response, "ok", ok) && ok);
 }
 
+static void testLoginKeyboard() {
+    NSArray *stock = @[@"builtin:prelogin", @"loginwindow:login"];
+    NSArray *plugin = @[@"builtin:prelogin", @"EldenUnlockPlugin:pin"];
+    assert(consoleLoginForMechanisms(stock) == ConsoleLogin::native);
+    assert(consoleLoginForMechanisms(plugin) == ConsoleLogin::touch);
+    assert(consoleLoginForMechanisms(nil) == ConsoleLogin::unknown);
+    assert(consoleLoginForMechanisms(@[@"Other:login"]) == ConsoleLogin::unknown);
+    assert(consoleLoginForMechanisms([stock arrayByAddingObject:@"Other:postlogin"]) == ConsoleLogin::native);
+    assert(consoleLoginForMechanisms([plugin arrayByAddingObject:@"loginwindow:login"]) == ConsoleLogin::unknown);
+    loginPrefs = [NSMutableDictionary dictionary];
+    rootPrefs = [NSMutableDictionary dictionary];
+    testUID = 501;
+    assert(!setLoginWindowKeyboard(true) && loginPrefs.count == 0 && rootPrefs.count == 0);
+    testUID = 0;
+    assert(!nativeLoginKeyboardEnabled(ConsoleLogin::native));
+    assert(setLoginWindowKeyboard(true));
+    assert(nativeLoginKeyboardEnabled(ConsoleLogin::native));
+    assert(!nativeLoginKeyboardEnabled(ConsoleLogin::touch));
+    assert(!nativeLoginKeyboardEnabled(ConsoleLogin::unknown));
+    assert([rootPrefs[@"virtualKeyboardEnabledByAccessibility"] isEqual:@YES]);
+    assert([rootPrefs[@"AssistiveControlType"] isEqual:@2]);
+    assert(processChecks == 0);
+
+    loginPrefs[@"accessibilitySettings"][@"VoiceOverOnOff"] = @YES;
+    assert(setLoginWindowKeyboard(false));
+    assert(processChecks == 2 && !nativeLoginKeyboardEnabled(ConsoleLogin::native));
+    assert(!rootPrefs[@"AssistiveControlType"]);
+    assert([loginPrefs[@"accessibilitySettings"][@"VoiceOverOnOff"] isEqual:@YES]);
+    assert(setLoginWindowKeyboard(true) && setLoginWindowKeyboard(true));
+    assert(nativeLoginKeyboardEnabled(ConsoleLogin::native));
+    assert([loginPrefs[@"accessibilitySettings"][@"VoiceOverOnOff"] isEqual:@YES]);
+    loginPrefs[@"accessibilitySettings"][@"AssistiveControlType"] = @1;
+    assert(setLoginWindowKeyboard(true) && setLoginWindowKeyboard(false));
+    assert([loginPrefs[@"accessibilitySettings"][@"AssistiveControlType"] isEqual:@1]);
+    loginPrefs[@"accessibilitySettings"][@"AssistiveControlType"] = @2;
+    rootPrefs[@"AssistiveControlType"] = @1;
+    assert(setLoginWindowKeyboard(true) && setLoginWindowKeyboard(false));
+    assert(processChecks == 2 && [rootPrefs[@"AssistiveControlType"] isEqual:@1]);
+    puts("PASS: native login keyboard, provider ownership, user isolation and Switch Control");
+}
+
+static void testLoginStatus() {
+    loginPrefs[@"accessibilitySettings"] = @{@"virtualKeyboardOnOff": @YES, @"AssistiveControlType": @2};
+    auto check = [](ConsoleLogin mode, id auth, id keyboard) {
+        testConsoleLogin = mode;
+        auto result = handleRequest(R"({"cmd":"status"})", helper);
+        NSData *bytes = [NSData dataWithBytes:result.data() length:result.size()];
+        NSDictionary *status = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+        assert([status[@"ok"] isEqual:@YES]);
+        assert([status[@"authdbEnabled"] isEqual:auth]);
+        assert([status[@"nativeLoginKeyboardEnabled"] isEqual:keyboard]);
+        assert([status[@"autoLoginEnabled"] isEqual:@NO]);
+    };
+    check(ConsoleLogin::native, @NO, @YES);
+    check(ConsoleLogin::touch, @YES, @NO);
+    check(ConsoleLogin::unknown, NSNull.null, NSNull.null);
+    puts("PASS: native, touch and unknown login status");
+}
+
 int main() { @autoreleasepool {
+    testLoginKeyboard();
+    testLoginStatus();
     // Restart with a window already on screen. Native login remains viable.
     expect("verify_native", 10, 1);
     assert(!writes && gTouchOwner == -1);
@@ -70,6 +166,7 @@ int main() { @autoreleasepool {
     expect("verify_native", 20, 1);
     assert(gUnlockPhase == "INVOKE" && gTouchOwner == -1);
     expect("touch_acquire", 20);
+    assert(keyboardCalls == 0);
     expect("ui_shown", 20);
     unsigned shown = writes;
     expect("ui_shown", 20);
@@ -77,6 +174,7 @@ int main() { @autoreleasepool {
     assert(writes == shown && keyboardCalls == 2);
     expect("verify_native", 20, 1);
     expect("ui_shown", 20, 0, "expired");
+    assert(keyboardCalls == 2);
     expect("handoff_failed", 20, 1, "unauthorized", root);
     expect("handoff_failed", 20, 1, "expired", other);
     expect("handoff_failed", 19, 1, "expired");

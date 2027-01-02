@@ -238,11 +238,26 @@ static bool is_transition_busy(char *reasonBuf, size_t reasonCap) {
   return eldenIsTransitionActiveAt(gFusPath, gPhasePath, now_ms(), true, reasonBuf, reasonCap);
 }
 
+static unsigned wakeRequests;
+static bool panelLit;
+static void schedule_display_worker(void *(*worker)(void *), uint64_t powerSeq) {
+  assert(worker && !powerSeq);
+  ++wakeRequests;
+}
+
+static CFTypeRef display_property(io_service_t service, CFStringRef key) {
+  assert(service == 101 && CFEqual(key, CFSTR("sm8750-display-power")));
+  return CFRetain(panelLit ? kCFBooleanTrue : kCFBooleanFalse);
+}
+
+#include "../tools/EldenInternalDisplay.h"
+#define IORegistryEntryCreateCFProperty(service, key, allocator, options) display_property(service, key)
 #define geteuid() M.desktopUid
 #define CGDisplayIsAsleep(display) 0
 #include "../scripts/elden_powerkey_sleep.c"
 #undef CGDisplayIsAsleep
 #undef geteuid
+#undef IORegistryEntryCreateCFProperty
 
 static void reset_env(uint64_t tStart) {
   memset(&M, 0, sizeof(M));
@@ -720,6 +735,19 @@ int main(int argc, char **argv) {
   (void)wake_rescue_worker((void *)(uintptr_t)gWakeRescueGen);
   assert(M.ctlCalls == 1);
   printf("PASS [9] wake_rescue_worker skips during active FUS fence and rescues when idle\n");
+
+  BridgeState bridge = {.displaySvc = 101, .panelOn = true};
+  uint64_t generation = gWakeRescueGen;
+  panelLit = false;
+  on_display_interest(&bridge, 101, kIOMessageServicePropertyChange, NULL);
+  assert(!bridge.panelOn && gWakeRescueGen == generation + 1);
+  panelLit = true;
+  on_display_interest(&bridge, 102, kIOMessageDeviceHasPoweredOn, NULL);
+  assert(!wakeRequests);
+  on_display_interest(&bridge, 101, kIOMessageServicePropertyChange, NULL);
+  on_display_interest(&bridge, 101, kIOMessageServicePropertyChange, NULL);
+  assert(bridge.panelOn && wakeRequests == 1);
+  printf("PASS: internal panel blank and wake ignore unrelated and duplicate messages\n");
 
   run_regressions();
   return 0;

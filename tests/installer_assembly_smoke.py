@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import plistlib
+import tomllib
 from pathlib import Path
 import runpy
 import sys
@@ -22,14 +24,27 @@ class InstallerAssemblyTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         cls.root = Path(tmp.name)
-        builder["stage_assembly_sources"](cls.root, upstream, ROOT)
         cls.src = cls.root / "opt/erhai/src"
-        (cls.src.parent / "release.json").write_text(json.dumps({"revision": "7e6ee045c7da", "macos": "27.3 (26C62)"}))
+        (cls.src / "image").mkdir(parents=True)
+        (cls.src / "image/seed_settings.py").write_text("# stale seed")
+        (cls.src / "image/obsolete.py").touch()
+        (cls.src.parent / "release.json").write_text('{"revision": "old"}')
+        with patch.dict(os.environ, PROJECT_REVISION="7e6ee045c7da"):
+            builder["stage_assembly_release"](cls.root, upstream, ROOT, "v1-test", "https://example.org/v1-test")
         cls.audit = builder["audit_initramfs_compliance"](cls.root)
         cls.ops = engine.DeviceOps(engine.EngineConfig(mode="install", upstream_repo=cls.src, work_root=cls.root))
         cls.ops.check_assembly()
         import tablet
         cls.tablet = tablet
+
+    def test_cached_assembly_refresh(self):
+        self.assertFalse((self.src / "image/obsolete.py").exists())
+        self.assertEqual((self.src / "image/seed_settings.py").read_bytes(),
+                         (upstream / "image/seed_settings.py").read_bytes())
+        release = json.loads((self.src.parent / "release.json").read_text())
+        self.assertEqual(release["revision"], "7e6ee045c7da")
+        self.assertEqual(release["version"], "v1-test")
+        self.assertEqual(release["assets"], "https://example.org/v1-test")
 
     def test_real_assembly_entry(self):
         root, ops, tablet = self.root, self.ops, self.tablet
@@ -53,6 +68,28 @@ class InstallerAssemblyTest(unittest.TestCase):
                 self.assertEqual(fetch.call_args.args[1]["file"], "kernelcache.release.mac17j")
                 self.assertTrue((root / mode / "recipe-work/display-override.plist").is_file())
 
+
+    def test_native_lock_keyboard_before_center_setup(self):
+        seed = runpy.run_path(str(self.src / "image/seed_settings.py"))
+        settings = tomllib.loads(engine.render_user_recipe_toml("zh_CN", None))["settings"]
+        original = {seed["LOGIN"]: plistlib.dumps({"accessibilitySettings": {"VoiceOver": True}})}
+        for auto_login in (True, False):
+            with self.subTest(auto_login=auto_login):
+                settings["auto_login"] = auto_login
+                files = {path: data for path, data, *_ in seed["files"](settings, original)}
+                login = plistlib.loads(files[seed["LOGIN"]])
+                self.assertEqual("autoLoginUser" in login, auto_login)
+                self.assertEqual("private/etc/kcpassword" in files, auto_login)
+                self.assertTrue(login["accessibilitySettings"]["VoiceOver"])
+                desktop = plistlib.loads(files[f"Users/{settings['user']}/Library/Preferences/com.apple.universalaccess.plist"])
+                for domain in (login["accessibilitySettings"], desktop):
+                    self.assertTrue(domain["virtualKeyboardOnOff"])
+                    self.assertEqual(domain["AssistiveControlType"], 2)
+
+        settings["accessibility_keyboard"] = False
+        paths = {path for path, *_ in seed["files"](settings, {})}
+        self.assertNotIn(seed["LOGIN"], paths)
+        self.assertFalse(any(path.endswith("com.apple.universalaccess.plist") for path in paths))
 
     def test_preflight_requires_verified_helpers(self):
         with patch.object(self.tablet.system_disk, "write_metadata", None):

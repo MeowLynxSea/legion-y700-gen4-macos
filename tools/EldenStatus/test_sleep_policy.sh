@@ -461,6 +461,6 @@ do {
 
 print("PASS sleep profiles, blank, lock, background, delayed and timed sleep, low battery, transfers, peripherals, plugged-only keep-alive, dark LPM, PowerNap/Spotlight & FUS transition fence")
 TEST
-swiftc -import-objc-header ../EldenLockSwitch.h \
+swiftc -import-objc-header EldenStatusBridge.h \
     "$tmp/main.swift" ../EldenKeyboard/FocusPolicy.swift SleepPolicy.swift SleepService.swift -o "$tmp/test"
 "$tmp/test"

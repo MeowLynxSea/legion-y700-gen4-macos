@@ -210,13 +210,15 @@ func readInterfaceCounters(_ ifName: String = "en0") -> NetTrafficCounters? {
 
 /// Reusable IOKit service handle cache to avoid repeated IOServiceGetMatchingService IPC on hot ticks.
 private final class CachedIOService {
-    private let className: String
-    private let filter: ((io_service_t) -> Bool)?
+    private let copyService: () -> io_service_t
     private var service: io_service_t = IO_OBJECT_NULL
 
-    init(_ className: String, filter: ((io_service_t) -> Bool)? = nil) {
-        self.className = className
-        self.filter = filter
+    init(_ className: String) {
+        copyService = { IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(className)) }
+    }
+
+    init(copyService: @escaping () -> io_service_t) {
+        self.copyService = copyService
     }
 
     deinit {
@@ -232,23 +234,7 @@ private final class CachedIOService {
 
     private func ensure() -> io_service_t {
         if service == IO_OBJECT_NULL {
-            if let filter {
-                var iter: io_iterator_t = IO_OBJECT_NULL
-                if IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(className), &iter) == KERN_SUCCESS {
-                    defer { IOObjectRelease(iter) }
-                    while true {
-                        let cand = IOIteratorNext(iter)
-                        if cand == IO_OBJECT_NULL { break }
-                        if filter(cand) {
-                            service = cand
-                            break
-                        }
-                        IOObjectRelease(cand)
-                    }
-                }
-            } else {
-                service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(className))
-            }
+            service = copyService()
         }
         return service
     }
@@ -282,17 +268,7 @@ private final class CachedIOService {
 }
 
 private let gHidService = CachedIOService("IOHIDSystem")
-private let gGopService = CachedIOService("NativeGopDisplay") { svc in
-    if let role = IORegistryEntryCreateCFProperty(svc, "NativeGopDisplayRole" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
-       role == "external" {
-        return false
-    }
-    if let ext = IORegistryEntryCreateCFProperty(svc, "external" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() {
-        if let b = ext as? Bool, b { return false }
-        if let n = ext as? NSNumber, n.intValue != 0 { return false }
-    }
-    return true
-}
+private let gGopService = CachedIOService(copyService: eldenCopyInternalDisplay)
 private let gBattService = CachedIOService("AppleSmartBattery")
 private let gThermalService = CachedIOService("Sm8750Thermal")
 

@@ -166,6 +166,7 @@ def download_and_verify_linux_prebuilt(
     progress_cb=None,
     wizard_state=None,
     status_cb=None,
+    expected_sums_sha256: str | None = None,
 ) -> dict[str, Path]:
     """Download & SHA-256-verify LINUX-PREBUILT-SHA256SUMS + manifest + elden-linux-rootfs-fwfree.tar.zst."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -179,7 +180,8 @@ def download_and_verify_linux_prebuilt(
         return raw
 
     sums_path = dest_dir / LINUX_SUMS_NAME
-    _download_verified(_url_for(LINUX_SUMS_NAME), sums_path, wizard_state=wizard_state, status_cb=status_cb)
+    _download_verified(_url_for(LINUX_SUMS_NAME), sums_path, expected_sums_sha256 or "",
+                       wizard_state=wizard_state, status_cb=status_cb)
     sums = parse_linux_prebuilt_sums(sums_path)
 
     man_path = _download_verified(_url_for(LINUX_MANIFEST_NAME), dest_dir / LINUX_MANIFEST_NAME,

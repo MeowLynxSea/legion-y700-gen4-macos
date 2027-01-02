@@ -2535,3 +2535,109 @@ guards = [
   "test_component_installers.py::test_runtime_quarantine",
   "test_component_installers.py::test_powerkey_registration",
 ]
+
+[[pitfalls]]
+id = 181
+workspace_ids = []
+severity = "P1"
+subsystem = "boot_menu_preferences"
+enforcement = "automated_guard"
+summary = "The embedded UFS loader mounts the ESP read-only. Save menu preferences to two alternating, verified records in macos_nvram and load them before choosing the last OS or a one-shot target. A changed unixnu.toml takes precedence."
+guards = [
+  "test_menu_settings.py::test_menu_settings_save_and_reboot",
+  "test_menu_settings.py::test_menu_settings_boot_order",
+  "test_prebuilt_and_macos_assembly.py::test_v11_release_checks_menu_mirror_and_pen",
+]
+
+[[pitfalls]]
+id = 182
+workspace_ids = []
+severity = "P1"
+subsystem = "mirrored_scanout_and_pen"
+enforcement = "automated_guard"
+summary = "Validate a mirrored scanout against the active output mode to avoid stretching the desktop relative to the cursor. Bind pen HID and its event service to the internal display across reconnects. Retry transient pen startup failure once without spinning the touch worker."
+guards = [
+  "test_verify_release.py::test_mirror_flip_geometry",
+  "test_verify_release.py::test_display_input_routing",
+  "run_upstream_host_tests.sh::suite:gop_host",
+  "run_upstream_host_tests.sh::suite:touch_display_sync",
+  "test_prebuilt_and_macos_assembly.py::test_v11_release_checks_menu_mirror_and_pen",
+]
+
+[[pitfalls]]
+id = 183
+workspace_ids = []
+severity = "P1"
+subsystem = "native_lock_keyboard"
+enforcement = "automated_guard"
+summary = "A native lock can leave a tablet without a password keyboard before PIN setup or after touch login is disabled. Seed both sessions, restore the LoginWindow keyboard for native login and only switch an idle native session after a confirmed lock."
+guards = [
+  "tests/installer_assembly_smoke.py::test_native_lock_keyboard_before_center_setup",
+  "tools/EldenStatus/test_lock_manager.sh::token:assert(!native.needsLoginWindow(explicitLock: false, screenLocked: false))",
+  "tools/EldenUnlock/tests/test_unlock_daemon.mm::token:testLoginKeyboard()",
+  "test_verify_release.py::test_elden_unlock_suite_localization_and_safety",
+]
+
+[[pitfalls]]
+id = 184
+workspace_ids = []
+severity = "P2"
+subsystem = "gesture_strip_dock"
+enforcement = "automated_guard"
+summary = "CoreDock saves automatic hiding across processes. Restore the user's prior Dock setting when the strip stops managing the screen and cancel delayed reveals and Finder checks."
+guards = [
+  "test_desktop_extras.py::test_desktop_display_and_gestures",
+  "tools/EldenDesktopExtras/tests/gestures.test.cjs::token:Dock restores the prior auto-hide preference",
+  "tools/EldenDesktopExtras/tablet.js::token:dock.setActive(false)",
+]
+
+[[pitfalls]]
+id = 185
+workspace_ids = []
+severity = "P1"
+subsystem = "installer_auto_mirror"
+enforcement = "automated_guard"
+summary = "Pin automatic downloads to the GitHub release checksums even if a faster mirror serves an older copy of the same tag. Keep upstream Git off the asset-only mirror, retry slow routes after other sources fail and bound probe time at CLI exit."
+guards = [
+  "test_elden_wizard.py::test_auto_upstream_falls_back_to_archive_only_on_network_failure",
+  "test_elden_wizard.py::test_upstream_rechecks_old_cache_and_accepts_repacked_source",
+  "test_elden_wizard.py::test_probe_timeout_does_not_block_cli_exit",
+  "test_elden_wizard.py::test_auto_prebuilt_pins_github_checksums_across_boot_macos_and_linux",
+  "test_elden_wizard.py::test_auto_same_tag_installer_rejects_stale_mirror_digest",
+  "test_on_device_installer.py::test_only_slow_official_route_completes_for_wizard_and_tablet",
+  "scripts/builder/elden-installer-build.py::token:QEMU mirror taps",
+]
+
+[[pitfalls]]
+id = 186
+workspace_ids = []
+severity = "P1"
+subsystem = "internal_display_consumers"
+enforcement = "automated_guard"
+summary = "A persistent DP service may enumerate first even without a monitor. Select the internal panel by its power message marker and role, use its actual power state for authentication, and observe property changes for blank and wake."
+guards = [
+  "tools/EldenUnlock/tests/test_display_state.mm::token:testPanelSelection()",
+  "tools/EldenUnlock/elden-unlockd.mm::token:eldenCopyInternalDisplay()",
+  "scripts/elden_powerkey_sleep.c::token:eldenCopyInternalDisplay()",
+  "tools/EldenPowerKeySleep/test_powerkey_bridge.sh::token:internal panel blank and wake",
+  "tools/EldenStatus/test_lock_manager.sh::token:testLockShortcut()",
+  "tools/EldenStatus/test_lock_manager.sh::token:wake retains a confirmed login mode",
+  "tools/EldenUnlock/tests/test_unlock_daemon.mm::token:testLoginStatus()",
+  "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:pendingLogin",
+  "test_verify_release.py::test_selfcheck_unlock_hygiene_and_presleep_cli_flags",
+  "test_verify_release.py::test_selfcheck_internal_panel_power",
+  "test_first_install_tools.py::test_optional_initial_rotation_and_multidisplay_lockscreen_guards",
+]
+
+[[pitfalls]]
+id = 187
+workspace_ids = []
+severity = "P1"
+subsystem = "installer_cached_assembly"
+enforcement = "automated_guard"
+summary = "Rebuild the allowlisted assembly tree and release metadata when relinking cached installer images. Otherwise an updated installer may seed an older system without the login keyboard."
+guards = [
+  "tests/installer_assembly_smoke.py::test_cached_assembly_refresh",
+  "tests/installer_assembly_smoke.py::test_native_lock_keyboard_before_center_setup",
+  "test_on_device_installer.py::test_installer_release_identity",
+]

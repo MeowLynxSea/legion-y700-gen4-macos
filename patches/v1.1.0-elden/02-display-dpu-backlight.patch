@@ -1909,10 +1909,18 @@ index 00000000..ca54e2f2
 +
 +}  // namespace goprotate
 diff --git a/drivers/soc/display/NativeGopDisplay/GopScale.h b/drivers/soc/display/NativeGopDisplay/GopScale.h
-index 37f1ae65..d34f426e 100644
+index 37f1ae65..bf22b02e 100644
 --- a/drivers/soc/display/NativeGopDisplay/GopScale.h
 +++ b/drivers/soc/display/NativeGopDisplay/GopScale.h
-@@ -28,22 +28,32 @@ inline bool identity(const BaseGeometry &g, uint32_t sw, uint32_t sh, uint32_t d
+@@ -2,6 +2,7 @@
+ // Source/destination validation, presentation policy and integer bilinear CPU fallback.
+ #pragma once
+ #include "GopCompose.h"
++#include "../Sm8750Dpu/Sm8750DpuFlipClient.h"
+
+ namespace gopscale {
+
+@@ -28,22 +29,48 @@ inline bool identity(const BaseGeometry &g, uint32_t sw, uint32_t sh, uint32_t d
    return sw >= dw && sh >= dh && g.source == gopcompose::panelRect(dw, dh) && g.destination == g.source;
  }
  
@@ -1923,6 +1931,22 @@ index 37f1ae65..d34f426e 100644
 +{
 +  return !dest.empty() && dest.x >= whole.x && dest.y >= whole.y &&
 +         dest.right() <= whole.right() && dest.bottom() <= whole.bottom();
++}
++
++inline void setFlipGeometry(Sm8750DpuFlipRequest &request, const BaseGeometry &geometry,
++                            uint32_t width, uint32_t height)
++{
++  request.sourceX = geometry.source.x;
++  request.sourceY = geometry.source.y;
++  request.sourceWidth = geometry.source.w;
++  request.sourceHeight = geometry.source.h;
++  const Rect &dest = geometry.destination;
++  if (destInside(dest, gopcompose::panelRect(width, height))) {
++    request.destX = uint32_t(dest.x);
++    request.destY = uint32_t(dest.y);
++    request.destWidth = uint32_t(dest.w);
++    request.destHeight = uint32_t(dest.h);
++  }
 +}
 +
  inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job,
@@ -1950,7 +1974,7 @@ index 37f1ae65..d34f426e 100644
        if (cursor.empty() && (!hwCursor || panel.cursor.empty()))
          return draw;
        if (hwCursor && flipEnabled && job.flip && !job.refresh) {
-@@ -51,15 +61,15 @@ inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job
+@@ -51,15 +78,15 @@ inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job
          draw.cursorOnlyFlip = true;
        }
      }
@@ -1972,7 +1996,7 @@ index 37f1ae65..d34f426e 100644
    }
    const gopcompose::Damage damage = gopcompose::cursorDamage(panel.cursor, cursor);
 diff --git a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
-index 5bb99171..b3d156cb 100644
+index 5bb99171..6c9cc149 100644
 --- a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 +++ b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
 @@ -51,6 +51,7 @@
@@ -2628,7 +2652,7 @@ index 5bb99171..b3d156cb 100644
  void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry)
  {
      if (surface)
-@@ -2396,20 +2706,38 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
+@@ -2396,30 +2706,46 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
      request->keepBase = keepBase ? 1u : 0u;
      if (!keepBase && surface) {
          const uint32_t format = ioSurfacePixelFormat(surface), planes = ioSurfacePlaneCount(surface);
@@ -2640,13 +2664,12 @@ index 5bb99171..b3d156cb 100644
 +                            (format == kSm8750DpuFormatNv12Video || format == kSm8750DpuFormatNv12Full);
 +        const bool own = !isNv12 && format == gopcompose::kFormatBGRALossless && planes == 1;   // laid out as SurfacePixels.h says
          const SurfacePixels pixels = own ? planePixels(surface, 0) : SurfacePixels{ioSurfaceBaseOffset(surface), ioSurfaceBytesPerRow(surface), 4, 0, 0};
-         if (const uint64_t now = uint64_t(format) << 32 | pixels.flagsBytesPerRow; now != fLayout && fLayouts++ < 8) {
-             fLayout = now;
-             GOPLOG("%s frames: %llux%llu format %#x, compression type %u, %llu bytes: %s\n", isExternal() ? "external display" : "panel",
-                    ioSurfaceWidth(surface), ioSurfaceHeight(surface), format, own ? ioSurfaceCompressionTypeOfPlane(surface, 0) : 0, ioSurfaceAllocSize(surface),
+-        if (const uint64_t now = uint64_t(format) << 32 | pixels.flagsBytesPerRow; now != fLayout && fLayouts++ < 8) {
+-            fLayout = now;
+-            GOPLOG("%s frames: %llux%llu format %#x, compression type %u, %llu bytes: %s\n", isExternal() ? "external display" : "panel",
+-                   ioSurfaceWidth(surface), ioSurfaceHeight(surface), format, own ? ioSurfaceCompressionTypeOfPlane(surface, 0) : 0, ioSurfaceAllocSize(surface),
 -                   pixels.flagsBytesPerRow ? "compressed" : "plain rows");
-+                   isNv12 ? "NV12 semi-planar" : pixels.flagsBytesPerRow ? "compressed" : "plain rows");
-         }
+-        }
          request->surface = surface;
          request->memory = ioSurfaceMemory(surface);
 -        request->offset = pixels.offset - pixels.flagsBytes;
@@ -2673,26 +2696,27 @@ index 5bb99171..b3d156cb 100644
          request->width = ioSurfaceWidth(surface);
          request->height = ioSurfaceHeight(surface);
          if (geometry) {
-@@ -2417,9 +2745,16 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
-             request->sourceY = geometry->source.y;
-             request->sourceWidth = geometry->source.w;
-             request->sourceHeight = geometry->source.h;
-+            const uint32_t outW = static_cast<uint32_t>(fVideo.v_width), outH = static_cast<uint32_t>(fVideo.v_height);
-+            if (!geometry->destination.empty() && geometry->destination.x >= 0 && geometry->destination.y >= 0 &&
-+                uint64_t(geometry->destination.x) + uint64_t(geometry->destination.w) <= outW &&
-+                uint64_t(geometry->destination.y) + uint64_t(geometry->destination.h) <= outH) {
-+                request->destX = static_cast<uint32_t>(geometry->destination.x);
-+                request->destY = static_cast<uint32_t>(geometry->destination.y);
-+                request->destWidth = static_cast<uint32_t>(geometry->destination.w);
-+                request->destHeight = static_cast<uint32_t>(geometry->destination.h);
-+            }
+-            request->sourceX = geometry->source.x;
+-            request->sourceY = geometry->source.y;
+-            request->sourceWidth = geometry->source.w;
+-            request->sourceHeight = geometry->source.h;
++            // The boot framebuffer belongs to the panel. DP tracks its own active timing.
++            const auto mode = modeSize();
++            gopscale::setFlipGeometry(*request, *geometry, mode.width, mode.height);
++        }
++        if (const uint64_t now = uint64_t(format) << 32 | pixels.flagsBytesPerRow; now != fLayout && fLayouts++ < 8) {
++            fLayout = now;
++            GOPLOG("%s frames: %llux%llu format %#x, compression type %u, %llu bytes: %s, scanout rect %u,%u %ux%u\n", isExternal() ? "external display" : "panel",
++                   ioSurfaceWidth(surface), ioSurfaceHeight(surface), format, own ? ioSurfaceCompressionTypeOfPlane(surface, 0) : 0, ioSurfaceAllocSize(surface),
++                   isNv12 ? "NV12 semi-planar" : pixels.flagsBytesPerRow ? "compressed" : "plain rows",
++                   request->destX, request->destY, request->destWidth, request->destHeight);
          }
 -        request->format = own ? gopcompose::kFormatBGRA : format;
 -        request->planes = planes;
          request->copyUs = fCopies ? static_cast<uint32_t>(fCopyNs / fCopies / 1000) : 0;
      }
      if (!keepBase && !surface) {
-@@ -2427,7 +2762,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
+@@ -2427,7 +2753,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
      } else if (fHwCursor && pointer && !pointer->onPanel.empty()) {
          auto &c = request->cursor;
          const gopcompose::Overlay &o = pointer->overlay;
@@ -2701,7 +2725,7 @@ index 5bb99171..b3d156cb 100644
          if (pointer->scaled) {
              c.surface = c.memory = pointer->scaled;
              c.rowBytes = kPointerMax * 4;
-@@ -2477,7 +2812,8 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *,
+@@ -2477,7 +2803,8 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *,
          if (display->fBacklightCallout)
              display->backlightCallout(true);
      }
@@ -2711,7 +2735,7 @@ index 5bb99171..b3d156cb 100644
          display->swap_begin_gated();
  }
  
-@@ -2537,7 +2873,7 @@ void NativeGopDisplay::queueRefresh(const Job &job)
+@@ -2537,7 +2864,7 @@ void NativeGopDisplay::queueRefresh(const Job &job)
      const gopcompose::Offer result = gopcompose::offer(fSlot, job, &displaced);
      if (result == gopcompose::Offer::Taken)
          fCopyRequestTime = mach_absolute_time();
@@ -2720,7 +2744,7 @@ index 5bb99171..b3d156cb 100644
          IOLockWakeup(fCopyLock, &fSlot, true);
      IOLockUnlock(fCopyLock);
      if (result == gopcompose::Offer::Dropped)
-@@ -2611,6 +2947,7 @@ static void invalidateRows(const gopcompose::RowSource &source, int64_t x0, int6
+@@ -2611,6 +2938,7 @@ static void invalidateRows(const gopcompose::RowSource &source, int64_t x0, int6
  NativeGopDisplay::Pointer NativeGopDisplay::pointerOf(const Job &job)
  {
      Pointer p;
@@ -2728,7 +2752,7 @@ index 5bb99171..b3d156cb 100644
      IOSurface *surface = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
      if (!surface || !fCursorMode)
          return p;
-@@ -2680,9 +3017,11 @@ void NativeGopDisplay::scalePointer(Pointer &p, const gopcompose::BaseGeometry &
+@@ -2680,9 +3008,11 @@ void NativeGopDisplay::scalePointer(Pointer &p, const gopcompose::BaseGeometry &
  // One job on the copy thread, after its wait for the GPU: whether it is drawn at all (GopCompose.h verdict: never a frame the GPU has not
  // finished), the plan of what the panel shows (planJob), then a flip, a composition, or both (a refused flip is composed and the boot
  // framebuffer put back).
@@ -2741,7 +2765,7 @@ index 5bb99171..b3d156cb 100644
      if (isExternal())
          return flipExternal(job, finished, covered, flipped);
      if (job.kind == Job::kFull && !job.refresh)
-@@ -2695,7 +3034,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
+@@ -2695,7 +3025,7 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
          ++fUnfinishedTotal;
          setProperty("frames-unfinished", fUnfinishedTotal, 64);
          bool bootBack = false, preserved = false;
@@ -2750,7 +2774,7 @@ index 5bb99171..b3d156cb 100644
              fPanel.current = false;   // the next job composes the whole panel
              fUnfinishedJobs++;
              const Rect whole = gopcompose::panelRect(uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
-@@ -2706,7 +3045,10 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
+@@ -2706,7 +3036,10 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
                  if (fallback.preserve)
                      compose(fallback.plan, fallback.job, fFlippedSurface, Pointer{}, &preserved);
                  Sm8750DpuFlipRequest request;
@@ -2762,7 +2786,7 @@ index 5bb99171..b3d156cb 100644
                  setFlippedSurface(nullptr, {});
                  fPanel.flipped = false;
                  fPanel.cursor = Rect();
-@@ -2818,8 +3160,11 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
+@@ -2818,8 +3151,11 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
          fCursorX = pointer.overlay.x;
          fCursorY = pointer.overlay.y;
      }
@@ -2775,7 +2799,7 @@ index 5bb99171..b3d156cb 100644
      gopcompose::commitJob(fPanel, plan, *flipped, onPanel);
      if (latched || copied)
          countShown(job, latched, (*flipped && latched) || (copied && plan.bootBack) ? request.latchTimeAbs : 0);
-@@ -2869,7 +3214,12 @@ void NativeGopDisplay::flipExternal(const Job &job, bool finished, bool covered,
+@@ -2869,7 +3205,12 @@ void NativeGopDisplay::flipExternal(const Job &job, bool finished, bool covered,
              if (request.latched)
                  countShown(job, true, request.latchTimeAbs);
          }
@@ -2789,7 +2813,7 @@ index 5bb99171..b3d156cb 100644
      }
      __atomic_store_n(&fUnfinished, !*settled, __ATOMIC_RELEASE);
  }
-@@ -2913,7 +3263,7 @@ IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence)
+@@ -2913,7 +3254,7 @@ IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence)
      GpuFrame frame = {{job.base, job.overlay}, job.refresh ? start : UINT64_MAX,
                        timed ? goprefresh::fenceDeadlineAbs(start, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, marginAbs) : 0,
                        period, 0, 0};
@@ -2798,7 +2822,7 @@ index 5bb99171..b3d156cb 100644
      IOReturn status;
      for (;;) {
          // A mode change can finish during the wait. Only the cursor follows the new rate, the GPU still sees the original target.
-@@ -2951,8 +3301,11 @@ void NativeGopDisplay::showCursor(Job &job)
+@@ -2951,8 +3292,11 @@ void NativeGopDisplay::showCursor(Job &job)
  {
      gopcompose::CursorTaken taken;
      IOLockLock(fCopyLock);
@@ -2811,7 +2835,7 @@ index 5bb99171..b3d156cb 100644
      if (taken.shared && job.overlay)
          reinterpret_cast<const OSObject *>(job.overlay)->retain();
      IOLockUnlock(fCopyLock);
-@@ -2977,6 +3330,7 @@ void NativeGopDisplay::showCursor(Job &job)
+@@ -2977,6 +3321,7 @@ void NativeGopDisplay::showCursor(Job &job)
      if (request.latched)
          presented(job.newestContent(), true, 4u, request.latchTimeAbs);
      IOLockLock(fCopyLock);
@@ -2819,7 +2843,7 @@ index 5bb99171..b3d156cb 100644
      fCursorSerial = fBusy.cursor;
      IOLockUnlock(fCopyLock);
      if (fJobDone)
-@@ -3010,10 +3364,67 @@ void NativeGopDisplay::copyLoop()
+@@ -3010,10 +3355,67 @@ void NativeGopDisplay::copyLoop()
              continue;
          }
          Job job;
@@ -2888,7 +2912,7 @@ index 5bb99171..b3d156cb 100644
          uint64_t waited = 0;
          absolutetime_to_nanoseconds(mach_absolute_time() - fCopyRequestTime, &waited);
          IOLockUnlock(fCopyLock);
-@@ -3035,14 +3446,44 @@ void NativeGopDisplay::copyLoop()
+@@ -3035,14 +3437,44 @@ void NativeGopDisplay::copyLoop()
          const bool finished = gpu != kIOReturnTimeout, covered = gpu == kIOReturnSuccess;
          erhaiTrace(fTrace, kErhaiTraceFenceDone, uint32_t(job.content), fence,
                     (finished ? 1u : 0u) | (covered ? 2u : 0u) | (fence ? 4u : 0u) | (job.refresh ? 8u : 0u));
@@ -2935,7 +2959,7 @@ index 5bb99171..b3d156cb 100644
          uint64_t done = 0;
          const bool signal = gopcompose::finishJob(fBusy, &done, fWaitSerial);
          fDoneSerial = done;
-@@ -3165,11 +3606,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
+@@ -3165,11 +3597,11 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
          }
      } else {
          const auto *display = read->display;
@@ -2950,7 +2974,7 @@ index 5bb99171..b3d156cb 100644
          width = GOP_SHOT_WIDTH;
          height = GOP_SHOT_HEIGHT;
      }
-@@ -3239,10 +3680,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
+@@ -3239,10 +3671,8 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
                                  : kIOReturnNotFound;
      display->holdFrame(false);
      OSSafeReleaseNULL(dpu);
@@ -2962,7 +2986,7 @@ index 5bb99171..b3d156cb 100644
      if (request.error)
          return request.error;
      if (!req->oldptr || read.header.source != GOP_SHOT_BOOT)
-@@ -3352,6 +3791,41 @@ bool NativeGopDisplay::ensureBuffers()
+@@ -3352,6 +3782,41 @@ bool NativeGopDisplay::ensureBuffers()
          GOPLOG("no memory for the row buffers\n");
          return false;
      }
@@ -3004,7 +3028,7 @@ index 5bb99171..b3d156cb 100644
      fTables->init();
      fLine = line;
      return true;
-@@ -3415,6 +3889,7 @@ struct NativeGopDisplay::Band {
+@@ -3415,6 +3880,7 @@ struct NativeGopDisplay::Band {
      BandJob *shared;
      Rect rect;
      uint64_t readNs, convertNs, writeNs;
@@ -3012,7 +3036,7 @@ index 5bb99171..b3d156cb 100644
      bool aborted;
  };
  
-@@ -3429,10 +3904,10 @@ void NativeGopDisplay::composeBand(Band *band)
+@@ -3429,10 +3895,10 @@ void NativeGopDisplay::composeBand(Band *band)
      const gopcompose::Overlay &o = *shared.overlay;
      const Rect &onPanel = *shared.onPanel, &r = band->rect;
      const Job &job = *shared.job;
@@ -3025,7 +3049,7 @@ index 5bb99171..b3d156cb 100644
      const uint64_t scaleBytes = scaled ? uint64_t(base.width) * 8 : 0;
      const uint64_t mapBytes = scaled ? uint64_t(fVideo.v_width) * sizeof(gopscale::Axis) : 0;
      auto *scaleRows = scaled ? static_cast<uint32_t *>(IOMalloc(scaleBytes)) : nullptr;
-@@ -3447,58 +3922,102 @@ void NativeGopDisplay::composeBand(Band *band)
+@@ -3447,58 +3913,102 @@ void NativeGopDisplay::composeBand(Band *band)
              if (x >= geometry.destination.x && x < geometry.destination.right())
                  xmap[x] = gopscale::axis(x, geometry.destination.x, geometry.destination.w, geometry.source.x, geometry.source.w);
      }
@@ -3164,7 +3188,7 @@ index 5bb99171..b3d156cb 100644
  }
  
  void NativeGopDisplay::copyBandThreadMain(void *arg, wait_result_t)
-@@ -3604,22 +4123,39 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3604,22 +4114,39 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          bzero(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
          bzero(fThumbCount, kThumbCols * kThumbRows * sizeof(uint32_t));
      }
@@ -3210,7 +3234,7 @@ index 5bb99171..b3d156cb 100644
              ++bandCount;
          }
      }
-@@ -3662,8 +4198,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3662,8 +4189,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
          // row partition and without concurrent writes to fThumbLuma/fThumbCount.
          __asm__ volatile("dsb sy" ::: "memory");
          for (uint64_t y = 0; y < height; y += kSampleStep) {
@@ -3227,7 +3251,7 @@ index 5bb99171..b3d156cb 100644
          }
      }
      if (plan.damage && !refresh && !aborted && haveBase)   // a frame from its region: what it left out must still be on the panel
-@@ -3718,10 +4260,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
+@@ -3718,10 +4251,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
      }
      if (refresh)
          return false;
@@ -3244,7 +3268,7 @@ index 5bb99171..b3d156cb 100644
      if (!fFirstLitLogged && stats.samples && fLastLitPerMille >= 500) {   // the login window (or a desktop) reached the panel
          fFirstLitLogged = true;
          uint64_t nowNs = 0;
-@@ -3761,7 +4305,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
+@@ -3761,7 +4296,9 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
          const uint32_t count = gopcompose::readBaseSpan(fLine, fRow, y, x, x + 1, &base);
          gopcompose::convertBaseSpan(fLine, fRow, x, x + 1, count, &base, *fTables);
          const uint32_t wanted = fLine[x];
@@ -3255,7 +3279,7 @@ index 5bb99171..b3d156cb 100644
          if (shown != wanted && !bad++) {
              fAuditX = x;
              fAuditY = y;
-@@ -3914,8 +4460,25 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -3914,8 +4451,25 @@ bool NativeGopDisplay::createDisplayAttributes()
      const Sm8750DpuTiming &preferred = fExternal.modes[0].timing;
      const uint32_t width = isExternal() ? preferred.width : modeSize().width;
      const uint32_t height = isExternal() ? preferred.height : modeSize().height;
@@ -3283,7 +3307,7 @@ index 5bb99171..b3d156cb 100644
      bool done = false;
      OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
      OSDictionary *chromaticity = OSDictionary::withCapacity(3);
-@@ -3973,7 +4536,8 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -3973,7 +4527,8 @@ bool NativeGopDisplay::createDisplayAttributes()
              OSSharedPtr<IORegistryEntry> tablet(IORegistryEntry::fromPath("/product", gIODTPlane), OSNoRetain);
              OSSharedPtr<OSObject> named(tablet ? tablet->copyProperty("product-name") : nullptr, OSNoRetain);
              const OSData *name = OSDynamicCast(OSData, named.get());   // a string with its NUL
@@ -3293,7 +3317,7 @@ index 5bb99171..b3d156cb 100644
                    appendNumber(product, "ProductID", productID, fBuiltin ? 64 : 32) &&
                    appendNumber(product, "SerialNumber", width << 16 | height) &&
                    appendString(product, "ProductName", name && name->getLength() ? static_cast<const char *>(name->getBytesNoCopy()) : "") &&
-@@ -4026,17 +4590,21 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -4026,17 +4581,21 @@ bool NativeGopDisplay::createDisplayAttributes()
          OSSafeReleaseNULL(pipeHeights);
          if (!pipeLimits)
              break;
@@ -3319,7 +3343,7 @@ index 5bb99171..b3d156cb 100644
          setProperty("IOMFBYUVPackedUnSupported", kOSBooleanTrue);
          // QuartzCore (AppleDisplay::update_display_limits) defaults IOMFBSupportsICC to true when absent;
          // neither NativeGopDisplay nor Sm8750Dpu implements IOMFB per-layer ICC LUT/matrix hooks yet.
-@@ -4069,8 +4637,9 @@ bool NativeGopDisplay::createDisplayAttributes()
+@@ -4069,8 +4628,9 @@ bool NativeGopDisplay::createDisplayAttributes()
          GOPLOG("createDisplayAttributes failed (%s)\n", done ? "its mode" : "an element or a property");
          return false;
      }
@@ -3331,7 +3355,7 @@ index 5bb99171..b3d156cb 100644
      if (fBuiltin && fFlipMode && !setProperty("hardware-scale-api", uint64_t(kSm8750DpuFlipVersion), 32))
          return false;
      return true;
-@@ -4123,7 +4692,8 @@ IOReturn NativeGopDisplay::selectMode_gated(unsigned int timingID)
+@@ -4123,7 +4683,8 @@ IOReturn NativeGopDisplay::selectMode_gated(unsigned int timingID)
          return publishMode(timingID);
      setRefresh_gated(sm8750dpu::kModes[timingID - kTimingID].hz);
      const IOReturn result = publishMode(timingID);
@@ -3342,7 +3366,7 @@ index 5bb99171..b3d156cb 100644
  
  // Outside the gate too: Sm8750Dp answers once the display runs in the mode, and plug_gated() took it over before that, or once the one
 diff --git a/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp b/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
-index 9da9e553..64db35a3 100644
+index 9da9e553..d5b00ff2 100644
 --- a/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
 +++ b/drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
 @@ -33,6 +33,7 @@
@@ -3353,7 +3377,36 @@ index 9da9e553..64db35a3 100644
  #include "GopExternal.h"
  #include "GopFrameInfo.h"
  #include "SurfacePixels.h"
-@@ -594,6 +595,23 @@ static void testJobs()
+@@ -45,6 +46,28 @@ static int failures, checks;
+ #define CHECK(c) do { ++checks; if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+
+ // ------------------------------------------------------------------------------------------------------------------- geometry
++static void testMirrorFlipGeometry()
++{
++  // Layer 0 and the hardware cursor use the same output coordinates, including black bars.
++  const Rect desktop{0, 0, 3040, 1904};
++  for (const Rect dest : {Rect{98, 0, 1724, 1080}, Rect{0, 60, 1920, 960}, Rect{0, 0, 1920, 1080}}) {
++    Sm8750DpuFlipRequest request{};
++    const auto geometry = gopscale::resolve({desktop, dest}, 3040, 1904, 1920, 1080);
++    gopscale::setFlipGeometry(request, geometry, 1920, 1080);
++    CHECK(request.sourceWidth == 3040 && request.sourceHeight == 1904);
++    CHECK(request.destX == uint32_t(dest.x) && request.destY == uint32_t(dest.y));
++    CHECK(request.destWidth == uint32_t(dest.w) && request.destHeight == uint32_t(dest.h));
++  }
++  Sm8750DpuFlipRequest panel{};
++  gopscale::setFlipGeometry(panel, {desktop, desktop}, 3040, 1904);
++  CHECK(panel.destWidth == 3040 && panel.destHeight == 1904);
++  for (const Rect clipped : {Rect{-1, 0, 1920, 1080}, Rect{1, 0, 1920, 1080}, Rect{0, 1, 1920, 1080}}) {
++    Sm8750DpuFlipRequest request{};
++    gopscale::setFlipGeometry(request, {desktop, clipped}, 1920, 1080);
++    CHECK(!request.destWidth && !request.destHeight);
++  }
++}
++
+ static void testGeometry()
+ {
+   CHECK(makeRect(0, 0, 0, 5).empty());
+@@ -594,6 +617,23 @@ static void testJobs()
  }
  
  // The cursor over the frame on the panel while the GPU draws the job's (takeCursor), and which swaps complete then (InFlight).
@@ -3377,7 +3430,7 @@ index 9da9e553..64db35a3 100644
  static void testCursorOvertakes()
  {
    const int f1 = 0, f2 = 0, k1 = 0, k2 = 0;
-@@ -2447,6 +2465,44 @@ static void testExternal()
+@@ -2447,6 +2487,44 @@ static void testExternal()
    CHECK(hertz(d.modes[0]) == 60);
    CHECK(findMode(d, 1002) == &d.modes[2] && !findMode(d, 999) && !findMode(d, 1003));
    CHECK(largest(d).width == 3840 && largest(d).height == 1440);
@@ -3422,7 +3475,7 @@ index 9da9e553..64db35a3 100644
    char id[37], other[37];
    uuid(d, id);
    CHECK(!strcmp(id, "10ACA11E-004C-34B1-2B07-E30002580154"));
-@@ -2465,10 +2521,231 @@ static void testExternal()
+@@ -2465,10 +2543,231 @@ static void testExternal()
    pipe.pending = true;
    CHECK(!pipe.forcedRefreshJob(&again) && pipe.currentJob(&again));
    CHECK(again.kind == Job::kFull && again.refresh && again.base == &pipe && again.content == first.content && again.serial > first.serial);
@@ -3654,7 +3707,15 @@ index 9da9e553..64db35a3 100644
      testPresentationContent();
      testRefreshContract();
      testModes();
-@@ -2487,6 +2764,7 @@ int main()
+@@ -2478,6 +2777,7 @@ int main()
+     testColorLog();
+     testFrameInfo();
+     testExternal();
++  testMirrorFlipGeometry();
+   testGeometry();
+   testParallelRows();
+   testPixels();
+@@ -2487,6 +2787,7 @@ int main()
    testLayers();
    testJobs();
    testCursorOvertakes();

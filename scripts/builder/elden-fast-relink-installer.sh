@@ -18,7 +18,13 @@ PREBUILT_SUMS="${PREBUILT_SUMS:-$WORK/prebuilt.sha256}"
 BUILDER_PY="${BUILDER_PY:-$ELDEN_REPO/scripts/builder/elden-installer-build.py}"
 INNER_SH="${INNER_SH:-$SCRIPT_DIR/elden-fast-relink-inner.sh}"
 DOCKER_IMG="${DOCKER_IMG:-erhai-macos-build:72bd104aabefd5bd}"
-VERSION="${VERSION:-v1.1.3-elden}"
+VERSION="${VERSION:-v1.1.4-elden}"
+if [ -z "${PROJECT_REVISION:-}" ]; then
+  PROJECT_REVISION=$(git -C "$ELDEN_REPO" rev-parse --short=12 HEAD) || {
+    echo "Set PROJECT_REVISION when using an exported Elden source tree." >&2
+    exit 1
+  }
+fi
 RELEASE_URL="${RELEASE_URL:-https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/${VERSION}}"
 JOBS="${JOBS:-$(nproc)}"
 HOST_UID="$(id -u)"
@@ -50,6 +56,7 @@ MOD_LIST=$(ls -1 "$OUT_MODULES_SRC"/*.ko 2>/dev/null | xargs -r -n1 basename | s
 
 docker run --rm \
   -e "VERSION=$VERSION" \
+  -e "PROJECT_REVISION=$PROJECT_REVISION" \
   -e "RELEASE_URL=$RELEASE_URL" \
   -e "MOD_LIST=$MOD_LIST" \
   -e "JOBS=$JOBS" \

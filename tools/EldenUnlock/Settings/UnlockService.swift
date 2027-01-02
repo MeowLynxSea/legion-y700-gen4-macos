@@ -8,6 +8,7 @@ struct Reply: Decodable, Sendable {
     var pinEnabled, patternEnabled, faceAvailable, faceEnrolled, faceReady: Bool?
     var defaultMode: String?
     var authdbEnabled, authdbAutoEnabled, authdbPluginInstalled, isAdmin, vaultCorrupt: Bool?
+    var autoLoginEnabled, nativeLoginKeyboardEnabled: Bool?
     var sudoFaceEnabled, sudoEnabled, sudoAvailable, sudoConflict: Bool?
     var terminal: String?
     var renewSudo, renewAdmin: Bool?
@@ -50,8 +51,8 @@ struct Reply: Decodable, Sendable {
         case "save_failed": return "保存失败，原设置未更改。"
         case "unknown_command": return "请更新平板的 EldenUnlock 服务。"
         case "unlock_not_installed": return "尚未安装触控锁屏系统组件，请在 EldenCenter 的「组件与自启」页安装「EldenUnlock 触控锁屏」。"
-        case "daemon_not_registered": return "解锁后台服务尚未注册，请到「组件与自启」页选择「开启解锁服务」或「修复…」。"
-        case "daemon_not_running": return "解锁后台服务（elden-unlockd）当前未运行，请检查「系统设置 → 通用 → 登录项与扩展」或在 EldenCenter 中开启后台服务后刷新。"
+        case "daemon_not_registered": return "解锁服务尚未注册。请到 EldenCenter「组件与自启」，在触控锁屏一栏点「修复…」。"
+        case "daemon_not_running": return "解锁服务未运行。请到 EldenCenter「组件与自启」查看触控锁屏状态。已停用时点「开启解锁服务」，启动异常时点「修复…」。"
         default: return "无法确认解锁服务状态，请刷新后重试。"
         }
     }

@@ -476,10 +476,10 @@ index 438c4c2..0b4a50f 100644
  }
  #endif
 diff --git a/firmware/boot-manager/ErhaiBootBridge.c b/firmware/boot-manager/ErhaiBootBridge.c
-index 7809bab..9b0e5d2 100644
+index 7809bab..435bce4 100644
 --- a/firmware/boot-manager/ErhaiBootBridge.c
 +++ b/firmware/boot-manager/ErhaiBootBridge.c
-@@ -266,6 +266,60 @@ UINTN ErhaiGetResumeCountdownSec(CONST UNIXNU_CONFIG *Config)
+@@ -266,6 +266,193 @@ UINTN ErhaiGetResumeCountdownSec(CONST UNIXNU_CONFIG *Config)
      return (mConfiguredTimeout > 0) ? (UINTN)mConfiguredTimeout : 0;
  }
  
@@ -520,6 +520,138 @@ index 7809bab..9b0e5d2 100644
 +    }
 +}
 +
++// The UFS driver publishes the ESP read-only. Keep menu settings separate
++// from both guard counters and the last-OS record, using the same FUA I/O.
++#define MENU_PREFS_FIRST  (BOOT_LAST_OS_SLOT + 1U)
++#define MENU_PREFS_MAGIC  0x46504D45U /* EMPF */
++#define MENU_PREFS_VERSION 1U
++
++typedef struct {
++    UINT8  Data[BOOT_GUARD_RECORD_BYTES];
++    UINT32 Sequence;
++    UINT32 Slot;
++} MENU_PREFS;
++
++BOOLEAN ErhaiMenuUsesNvram(CONST UNIXNU_CONFIG *Config)
++{
++    EFI_BLOCK_IO_PROTOCOL *Block;
++    if (Config->Volume == NULL) {
++        return TRUE;
++    }
++    return !EFI_ERROR(gBS->HandleProtocol(Config->Volume, &gEfiBlockIoProtocolGuid, (VOID **)&Block)) &&
++           Block->Media->ReadOnly;
++}
++
++STATIC BOOLEAN MenuPrefsValid(CONST UINT8 *Data)
++{
++    return boot_guard_get32(Data) == MENU_PREFS_MAGIC &&
++           boot_guard_get32(Data + 4) == MENU_PREFS_VERSION &&
++           boot_guard_get32(Data + BOOT_GUARD_RECORD_BODY) == boot_guard_crc32(Data, BOOT_GUARD_RECORD_BODY) &&
++           (Data[16] == STAGE0_ID_NONE || boot_last_os_is_valid_id(Data[16])) &&
++           Data[17] >= 1 && Data[17] <= 15 && Data[18] <= 1 &&
++           Data[19] <= 1 && Data[20] <= 1 && Data[21] <= 1;
++}
++
++// Keep the newest valid copy even after a torn write. If a slot cannot
++// be read, the other is still usable for boot, but do not overwrite either.
++STATIC EFI_STATUS ReadMenuPrefs(struct boot_guard_io *Io, MENU_PREFS *Newest)
++{
++    ZeroMem(Newest, sizeof(*Newest));
++    EFI_STATUS Status = ErhaiGuardInit(Io);
++    if (EFI_ERROR(Status)) {
++        return Status;
++    }
++    EFI_BLOCK_IO_PROTOCOL *Block = Io->ctx;
++    if (Block->Media->LastBlock <
++        ((EFI_LBA)(MENU_PREFS_FIRST + 2U) * BOOT_GUARD_SLOT_BYTES) / Block->Media->BlockSize - 1) {
++        return EFI_UNSUPPORTED;
++    }
++    for (UINT32 Slot = MENU_PREFS_FIRST; Slot < MENU_PREFS_FIRST + 2U; ++Slot) {
++        UINT8 Data[BOOT_GUARD_RECORD_BYTES];
++        if (Io->read(Io->ctx, Slot, Data) != 0) {
++            Status = EFI_DEVICE_ERROR;
++            continue;
++        }
++        if (!MenuPrefsValid(Data)) {
++            continue;
++        }
++        UINT32 Sequence = boot_guard_get32(Data + 8);
++        if (!Newest->Slot || (INT32)(Sequence - Newest->Sequence) > 0) {
++            CopyMem(Newest->Data, Data, sizeof(Data));
++            Newest->Sequence = Sequence;
++            Newest->Slot = Slot;
++        }
++    }
++    return Status;
++}
++
++EFI_STATUS ErhaiSaveMenuPrefs(CONST UNIXNU_CONFIG *Config, CONST CHAR8 *DefaultId,
++                              BOOLEAN RememberLast, INTN TimeoutSec, UNIXNU_THEME Theme, UINT8 Lang, BOOLEAN Invert)
++{
++    UINT8 Os = (UINT8)boot_entry_os_id(DefaultId);
++    if (Os == STAGE0_ID_NONE && AsciiStrCmp(DefaultId, BOOT_INSTALLER_ENTRY) != 0) {
++        return EFI_INVALID_PARAMETER;
++    }
++    struct boot_guard_io Io;
++    MENU_PREFS Previous;
++    EFI_STATUS Status = ReadMenuPrefs(&Io, &Previous);
++    if (EFI_ERROR(Status)) {
++        return Status;
++    }
++    UINT8 Data[BOOT_GUARD_RECORD_BYTES] = {0};
++    boot_guard_put32(Data, MENU_PREFS_MAGIC);
++    boot_guard_put32(Data + 4, MENU_PREFS_VERSION);
++    boot_guard_put32(Data + 8, Previous.Sequence + 1U);
++    boot_guard_put32(Data + 12, Config->MenuSourceCrc);
++    Data[16] = Os;
++    Data[17] = (UINT8)TimeoutSec;
++    Data[18] = RememberLast;
++    Data[19] = Theme == UniXNUThemeMinimal;
++    Data[20] = Lang;
++    Data[21] = Invert;
++    boot_guard_put32(Data + BOOT_GUARD_RECORD_BODY, boot_guard_crc32(Data, BOOT_GUARD_RECORD_BODY));
++
++    UINT32 Slot = Previous.Slot == MENU_PREFS_FIRST ? MENU_PREFS_FIRST + 1U : MENU_PREFS_FIRST;
++    UINT8 Verify[BOOT_GUARD_RECORD_BYTES];
++    if (Io.write(Io.ctx, Slot, Data) != 0 || Io.read(Io.ctx, Slot, Verify) != 0 ||
++        CompareMem(Data, Verify, sizeof(Data)) != 0) {
++        MenuCheckpoint("Menu prefs write failed\n");
++        return EFI_DEVICE_ERROR;
++    }
++    MenuCheckpoint("Menu prefs verified\n");
++    return EFI_SUCCESS;
++}
++
++STATIC VOID LoadMenuPrefs(UNIXNU_CONFIG *Config)
++{
++    struct boot_guard_io Io;
++    MENU_PREFS Prefs;
++    if (!ErhaiMenuUsesNvram(Config)) {
++        return;
++    }
++    (VOID)ReadMenuPrefs(&Io, &Prefs);
++    CONST UINT8 *Data = Prefs.Data;
++    // Editing unixnu.toml externally supersedes the older menu selection.
++    if (!Prefs.Slot || boot_guard_get32(Data + 12) != Config->MenuSourceCrc) {
++        return;
++    }
++    CONST CHAR8 *Id = Data[16] == STAGE0_ID_NONE ? BOOT_INSTALLER_ENTRY : boot_target_id(Data[16]);
++    for (UINTN i = 0; i < Config->EntryCount; ++i) {
++        UNIXNU_ENTRY *Entry = &Config->Entries[i];
++        if (Entry->Id && !Entry->Confirm && AsciiStrCmp(Entry->Id, Id) == 0) {
++            Config->DefaultIndex = i;
++            break;
++        }
++    }
++    Config->Timeout = Data[17];
++    Config->RememberLast = Data[18];
++    Config->Theme = Data[19] ? UniXNUThemeMinimal : UniXNUThemePicker;
++    Config->Lang = Data[20];
++    Config->Invert = Data[21];
++    ErhaiUpdateConfiguredTimeout(Config->Timeout);
++    MenuCheckpoint("Menu prefs loaded\n");
++}
++
 +VOID ErhaiApplyRememberedDefault(UNIXNU_CONFIG *Config)
 +{
 +    if (Config == NULL || !Config->RememberLast || Config->EntryCount == 0) {
@@ -530,7 +662,8 @@ index 7809bab..9b0e5d2 100644
 +        return;
 +    }
 +    for (UINTN i = 0; i < Config->EntryCount; ++i) {
-+        if (Config->Entries[i].Id != NULL && AsciiStrCmp(Config->Entries[i].Id, LastId) == 0) {
++        if (Config->Entries[i].Id != NULL && Config->Entries[i].Confirm == NULL &&
++            AsciiStrCmp(Config->Entries[i].Id, LastId) == 0) {
 +            Config->DefaultIndex = i;
 +            break;
 +        }
@@ -540,7 +673,7 @@ index 7809bab..9b0e5d2 100644
  VOID ErhaiEnterTerminal(VOID)
  {
      ErhaiEnterTerminalState(GetEntryMailbox(), "Menu");
-@@ -303,6 +357,96 @@ EFI_STATUS ErhaiBootActionFastboot(VOID)
+@@ -303,6 +490,96 @@ EFI_STATUS ErhaiBootActionFastboot(VOID)
      return ErhaiEnterFastboot(GetEntryMailbox(), "Menu");
  }
  
@@ -637,10 +770,11 @@ index 7809bab..9b0e5d2 100644
  STATIC stage0_u32 ProbeInstalledOs(
      CONST UNIXNU_CONFIG *Config,
      BOOLEAN HaveAndroid,
-@@ -438,6 +582,7 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
+@@ -438,6 +715,8 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
      }
  
      FilterUninstalledEntries(Config, mInstalledOs);
++    LoadMenuPrefs(Config);
 +    ErhaiApplyRememberedDefault(Config);
  
      CONST CHAR8 **Ids = AllocateZeroPool(Config->EntryCount * sizeof(CHAR8 *));
@@ -8524,7 +8658,7 @@ index 2a091cf..f8d6bd5 100644
  MAX_STALL_US = 1000000
  FEEDERS = {"MenuWait", "UniXNUBootEntry"}
 diff --git a/firmware/boot-manager/unixnu-boot-manager.patch b/firmware/boot-manager/unixnu-boot-manager.patch
-index 0e134ef..6710861 100644
+index 0e134ef..9fb8773 100644
 --- a/firmware/boot-manager/unixnu-boot-manager.patch
 +++ b/firmware/boot-manager/unixnu-boot-manager.patch
 @@ -1,8 +1,8 @@
@@ -8589,64 +8723,65 @@ index 0e134ef..6710861 100644
     }
   
     UniXNUUninstallInitrd (InitrdHandle);
-@@ -91,10 +94,18 @@ index 4b1e737..65ec1d9 100644
+@@ -91,10 +94,19 @@ index 4b1e737..65ec1d9 100644
       FreePool (Initrd);
     }
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
 -index 59db487..6f19d9a 100644
-+index 59db487..4d2c63b 100644
++index 59db487..d6b81f8 100644
  --- a/package/UniXNUPkg/Library/UniXNULib/Config.c
  +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
 -@@ -20,6 +20,9 @@
-+@@ -8,6 +8,7 @@
++@@ -8,6 +8,8 @@
 + **/
 + 
 + #include "Internal.h"
 ++#include "MinimalLogic.h"
+++#include "boot_guard.h"
 + 
 + #include <Library/FdtLib.h>
 + 
-+@@ -20,6 +21,9 @@
++@@ -20,6 +22,9 @@
   
   #define UNIXNU_ARCH_NAME        "AARCH64"
   #define UNIXNU_FALLBACK_LOADER  L"\\EFI\\BOOT\\BOOTAA64.EFI"
-@@ -104,7 +115,7 @@ index 59db487..6f19d9a 100644
+@@ -104,7 +116,7 @@ index 59db487..6f19d9a 100644
   
   #define UNIXNU_CONFIG_DIR  L"\\EFI\\UniXNU"
   #define UNIXNU_KITS_DIR    "Kits"
 -@@ -35,15 +38,15 @@
-+@@ -35,15 +39,15 @@
++@@ -35,15 +40,15 @@
   STATIC CONST CHAR8  mBuiltinConfig[] =
     "version = 1\n"
     "[boot]\n"
-@@ -126,7 +137,7 @@ index 59db487..6f19d9a 100644
+@@ -126,7 +138,7 @@ index 59db487..6f19d9a 100644
     "[[entry]]\n"
     "id = \"reset\"\n"
     "title = \"Restart\"\n"
 -@@ -55,10 +58,10 @@ STATIC CONST CHAR8  mBuiltinConfig[] =
-+@@ -55,10 +59,10 @@ STATIC CONST CHAR8  mBuiltinConfig[] =
++@@ -55,10 +60,10 @@ STATIC CONST CHAR8  mBuiltinConfig[] =
     "type = \"action\"\n"
     "action = \"shutdown\"\n"
     "[[entry]]\n"
-@@ -140,7 +151,7 @@ index 59db487..6f19d9a 100644
+@@ -140,7 +152,7 @@ index 59db487..6f19d9a 100644
   
   STATIC
   VOID
 -@@ -1131,6 +1134,12 @@ AddEntry (
-+@@ -1131,6 +1135,12 @@ AddEntry (
++@@ -1131,6 +1136,12 @@ AddEntry (
     Entry->Title  = UniXNUAsciiToUnicode (TomlGetString (Table, "title", TomlGetString (Table, "id", "Untitled")));
     Entry->Volume = Config->Volume;
     AsciiSPrint (Origin, sizeof (Origin), "entry %a", (Entry->Id != NULL) ? Entry->Id : "?");
-@@ -153,7 +164,7 @@ index 59db487..6f19d9a 100644
+@@ -153,7 +165,7 @@ index 59db487..6f19d9a 100644
   
     Type = TomlGetString (Table, "type", "efi");
     if (AsciiStrCmp (Type, "efi") == 0) {
 -@@ -1148,6 +1157,10 @@ AddEntry (
-+@@ -1148,6 +1158,12 @@ AddEntry (
++@@ -1148,6 +1159,12 @@ AddEntry (
         Entry->Action = UniXNUActionShutdown;
       } else if (AsciiStrCmp (Action, "exit") == 0) {
         Entry->Action = UniXNUActionExit;
-@@ -161,10 +172,12 @@ index 59db487..6f19d9a 100644
+@@ -161,10 +173,12 @@ index 59db487..6f19d9a 100644
  +      Entry->Action = UniXNUActionAndroid;
  +    } else if (AsciiStrCmp (Action, "fastboot") == 0) {
  +      Entry->Action = UniXNUActionFastboot;
@@ -8656,34 +8791,34 @@ index 0e134ef..6710861 100644
         Entry->Action = UniXNUActionTools;
       } else {
 -@@ -1163,7 +1176,8 @@ AddEntry (
-+@@ -1163,7 +1179,8 @@ AddEntry (
++@@ -1163,7 +1180,8 @@ AddEntry (
     }
   
     Entry->Path   = MakePath (UNIXNU_CONFIG_DIR, Path);
-@@ -174,7 +187,7 @@ index 59db487..6f19d9a 100644
+@@ -174,7 +188,7 @@ index 59db487..6f19d9a 100644
     Entry->Confirm = UniXNUAsciiToUnicode (TomlGetString (Table, "confirm", NULL));
     {
       TOML_NODE  *Titles = TomlGet (Table, "confirm_titles");
 -@@ -1289,7 +1303,7 @@ AddFallbackLoaders (
-+@@ -1289,7 +1306,7 @@ AddFallbackLoaders (
++@@ -1289,7 +1307,7 @@ AddFallbackLoaders (
     EFI_LOADED_IMAGE_PROTOCOL  *Self;
     CHAR16                     *SelfPath;
     UNIXNU_ENTRY                   *Entry;
-@@ -183,7 +196,7 @@ index 59db487..6f19d9a 100644
+@@ -183,7 +197,7 @@ index 59db487..6f19d9a 100644
     UINTN                      Actions;
     UINTN                      Found;
     CHAR16                     Title[48];
 -@@ -1316,6 +1330,37 @@ AddFallbackLoaders (
-+@@ -1316,6 +1333,37 @@ AddFallbackLoaders (
++@@ -1316,6 +1334,37 @@ AddFallbackLoaders (
     Config->EntryCount -= Actions;
   
     Found = 0;
-@@ -221,7 +234,15 @@ index 59db487..6f19d9a 100644
+@@ -221,7 +235,15 @@ index 59db487..6f19d9a 100644
     for (Index = 0; Index < Count; Index++) {
       if (!UniXNUFileExists (Handles[Index], UNIXNU_FALLBACK_LOADER)) {
         continue;
 -@@ -1419,14 +1464,27 @@ ApplyRoot (
-+@@ -1390,6 +1438,7 @@ ApplyRoot (
++@@ -1390,6 +1439,7 @@ ApplyRoot (
 +   Config->RotateSeconds   = (UINTN)MAX (0, TomlGetInteger (Boot, "rotate", 0));
 +   Config->FallbackTimeout = (UINTN)MAX (1, TomlGetInteger (Boot, "fallback_timeout", 10));
 +   Config->ConnectAll      = TomlGetBoolean (Boot, "connect_all", TRUE);
@@ -8691,11 +8826,11 @@ index 0e134ef..6710861 100644
 + 
 +   Ui              = TomlGet (Root, "ui");
 +   Config->Title   = UniXNUAsciiToUnicode (TomlGetString (Ui, "title", "UniXNU"));
-+@@ -1419,15 +1468,42 @@ ApplyRoot (
++@@ -1419,15 +1469,42 @@ ApplyRoot (
       Config->Console = UniXNUConsoleAuto;
     }
   
-@@ -230,6 +251,8 @@ index 59db487..6f19d9a 100644
+@@ -230,6 +252,8 @@ index 59db487..6f19d9a 100644
  +  Theme = TomlGetString (Ui, "theme", "picker");
  +  if (AsciiStriCmp (Theme, "picker") == 0) {
  +    Config->Theme = UniXNUThemePicker;
@@ -8704,7 +8839,7 @@ index 0e134ef..6710861 100644
  +  } else if (AsciiStriCmp (Theme, "default") == 0) {
       Config->Theme = UniXNUThemeDefault;
     } else if (AsciiStriCmp (Theme, "oc-like") == 0) {
-@@ -238,7 +261,7 @@ index 59db487..6f19d9a 100644
+@@ -238,7 +262,7 @@ index 59db487..6f19d9a 100644
  -    Config->Theme = UniXNUThemeDefault;
  -    ConfigError (Config, "[ui] theme '%a' is not default or oc-like", Theme);
  +    Config->Theme = UniXNUThemePicker;
@@ -8713,12 +8848,10 @@ index 0e134ef..6710861 100644
  +  }
  +  {
  +    CONST CHAR8  *Lang = TomlGetString (Ui, "lang", "en");
-@@ -249,10 +272,710 @@ index 59db487..6f19d9a 100644
- +      if (AsciiStriCmp (Lang, "en") != 0) {
- +        ConfigError (Config, "[ui] lang '%a' is not en or zh", Lang);
+@@ -251,8 +275,736 @@ index 59db487..6f19d9a 100644
  +      }
-++    }
-++  }
+ +    }
+    }
 ++  {
 ++    TOML_NODE  *RotNode = TomlGet (Ui, "rotation");
 ++    if (RotNode == NULL) {
@@ -8728,13 +8861,13 @@ index 0e134ef..6710861 100644
 ++    } else {
 ++      Config->Rotation = 90;
 ++      ConfigError (Config, "[ui] rotation must be 90 or 270");
- +    }
-    }
+++    }
+++  }
 ++  Config->Invert = TomlGetBoolean (Ui, "invert", FALSE);
   
     List = TomlGet (Root, "driver");
 +   for (Item = (List != NULL) ? List->Child : NULL; Item != NULL; Item = Item->Next) {
-+@@ -1506,9 +1582,11 @@ ApplyRoot (
++@@ -1506,9 +1583,11 @@ ApplyRoot (
 + 
 + STATIC
 + BOOLEAN
@@ -8749,7 +8882,7 @@ index 0e134ef..6710861 100644
 +   )
 + {
 +   EFI_STATUS  Status;
-+@@ -1517,7 +1595,7 @@ TryVolume (
++@@ -1517,25 +1596,59 @@ TryVolume (
 +   TOML_NODE   *Root;
 +   CHAR8       Error[96];
 + 
@@ -8758,8 +8891,10 @@ index 0e134ef..6710861 100644
 +   if (EFI_ERROR (Status)) {
 +     return FALSE;
 +   }
-+@@ -1526,16 +1604,49 @@ TryVolume (
++
++   Config->Volume = Volume;
 +   Status         = TomlParse (Text, Size, &Root, Error, sizeof (Error));
+++  Config->MenuSourceCrc = boot_guard_crc32 ((CONST UINT8 *)Text, (unsigned)Size);
 +   FreePool (Text);
 +   if (EFI_ERROR (Status)) {
 +-    ConfigError (Config, "unixnu.toml %a", Error);
@@ -8810,7 +8945,7 @@ index 0e134ef..6710861 100644
 + VOID
 + UniXNUConfigLoad (
 +   IN  EFI_HANDLE  ImageHandle,
-+@@ -1644,3 +1755,610 @@ UniXNUConfigLoad (
++@@ -1644,3 +1757,636 @@ UniXNUConfigLoad (
 +     }
 +   }
 + }
@@ -8899,8 +9034,9 @@ index 0e134ef..6710861 100644
 ++  return (UINTN)minimal_toml_section_kind (Line, (pkr_u32)LineLen);
 ++}
 ++
+++STATIC
 ++EFI_STATUS
-++UniXNUConfigSavePrefs (
+++SaveTomlPrefs (
 ++  IN OUT UNIXNU_CONFIG  *Config,
 ++  IN     CONST CHAR8    *DefaultId,
 ++  IN     BOOLEAN        RememberLast,
@@ -8933,13 +9069,6 @@ index 0e134ef..6710861 100644
 ++  CHAR8          Tmp[192];
 ++  TOML_NODE      *CheckRoot;
 ++  CHAR8          CheckErr[128];
-++
-++  if ((Config == NULL) || (Config->Volume == NULL) || !IsSafeTomlId (DefaultId) ||
-++      (TimeoutSec < 1) || (TimeoutSec > 15) ||
-++      ((Theme != UniXNUThemePicker) && (Theme != UniXNUThemeMinimal)))
-++  {
-++    return EFI_INVALID_PARAMETER;
-++  }
 ++
 ++  ThemeStr = (Theme == UniXNUThemeMinimal) ? "minimal" : "picker";
 ++
@@ -9402,6 +9531,38 @@ index 0e134ef..6710861 100644
 ++    return Status;
 ++  }
 ++
+++  return EFI_SUCCESS;
+++}
+++
+++EFI_STATUS
+++UniXNUConfigSavePrefs (
+++  IN OUT UNIXNU_CONFIG  *Config,
+++  IN     CONST CHAR8    *DefaultId,
+++  IN     BOOLEAN        RememberLast,
+++  IN     INTN           TimeoutSec,
+++  IN     UNIXNU_THEME   Theme,
+++  IN     UINT8          Lang,
+++  IN     BOOLEAN        Invert
+++  )
+++{
+++  EFI_STATUS Status;
+++
+++  if ((Config == NULL) || !IsSafeTomlId (DefaultId) ||
+++      (Lang > 1) || (TimeoutSec < 1) || (TimeoutSec > 15) ||
+++      ((Theme != UniXNUThemePicker) && (Theme != UniXNUThemeMinimal)))
+++  {
+++    return EFI_INVALID_PARAMETER;
+++  }
+++
+++  if (ErhaiMenuUsesNvram (Config)) {
+++    Status = ErhaiSaveMenuPrefs (Config, DefaultId, RememberLast, TimeoutSec, Theme, Lang, Invert);
+++  } else {
+++    Status = SaveTomlPrefs (Config, DefaultId, RememberLast, TimeoutSec, Theme, Lang, Invert);
+++  }
+++  if (EFI_ERROR (Status)) {
+++    return Status;
+++  }
+++
 ++  Config->RememberLast = RememberLast;
 ++  Config->Timeout      = TimeoutSec;
 ++  Config->Theme        = Theme;
@@ -9418,22 +9579,22 @@ index 0e134ef..6710861 100644
 ++  }
 ++  ErhaiUpdateConfiguredTimeout (TimeoutSec);
 ++  UniXNULog ("config: saved default='%a' remember_last=%d timeout=%d theme=%a lang=%a invert=%d",
-++             DefaultId, RememberLast ? 1 : 0, (INT32)TimeoutSec, ThemeStr, (Lang != 0) ? "zh" : "en", Invert ? 1 : 0);
+++             DefaultId, RememberLast ? 1 : 0, (INT32)TimeoutSec, (Theme == UniXNUThemeMinimal) ? "minimal" : "picker", (Lang != 0) ? "zh" : "en", Invert ? 1 : 0);
 ++  return EFI_SUCCESS;
 ++}
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Inject.c b/package/UniXNUPkg/Library/UniXNULib/Inject.c
  index 08f07b8..b56b407 100644
  --- a/package/UniXNUPkg/Library/UniXNULib/Inject.c
-@@ -269,7 +992,7 @@ index 08f07b8..b56b407 100644
+@@ -269,7 +1021,7 @@ index 08f07b8..b56b407 100644
       //
       // Global (config + kits) first, then the entry's own, /chosen last.
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
 -index e3a1220..5094025 100644
-+index e3a1220..e56e97c 100644
++index e3a1220..17dfdd5 100644
  --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
  +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
  @@ -20,6 +20,7 @@
-@@ -280,18 +1003,19 @@ index e3a1220..5094025 100644
+@@ -280,18 +1032,19 @@ index e3a1220..5094025 100644
   #include <Protocol/GraphicsOutput.h>
   #include <Protocol/UniXNUMenuPlugin.h>
   #include <Protocol/UniXNULoader.h>
@@ -9456,7 +9617,7 @@ index 0e134ef..6710861 100644
     EFI_HANDLE       Volume;      ///< Volume for Path/Dtb/Initrd.
     CHAR16           *Path;       ///< "\\EFI\\x.efi" or "fv:<GUID>".
     CHAR16           *Args;
-@@ -299,25 +1023,36 @@ index e3a1220..5094025 100644
+@@ -299,25 +1052,37 @@ index e3a1220..5094025 100644
     CHAR16           *Confirm;    ///< NULL, or the question shown before this entry boots (it never boots by countdown).
     CHAR16           **ConfirmTitles;  ///< Optional choices offered with the question; each adds ConfirmArgs[i] to Args.
     CHAR16           **ConfirmArgs;
@@ -9474,15 +9635,16 @@ index 0e134ef..6710861 100644
   
   #define UNIXNU_PORTRAIT_BELOW_DEFAULT  800   ///< width/height in thousandths.
 -@@ -277,6 +282,7 @@ typedef struct {
-+@@ -267,6 +274,7 @@ typedef struct {
++@@ -267,6 +274,8 @@ typedef struct {
 +   UINTN          RotateSeconds;    ///< Idle highlight rotation step, 0 = off.
 +   UINTN          FallbackTimeout;  ///< Used when Timeout < 0 and no input exists.
 +   BOOLEAN        ConnectAll;       ///< ConnectController all handles after drivers.
+++  UINT32         MenuSourceCrc;    ///< Bind saved overrides to the parsed menu file.
 ++  BOOLEAN        RememberLast;     ///< TRUE = default to last started OS from macos_nvram slot 2.
 +   //
 +   // [ui]
 +   //
-+@@ -277,6 +285,9 @@ typedef struct {
++@@ -277,6 +286,9 @@ typedef struct {
     UNIXNU_LAYOUT      Layout;
     UINTN          PortraitBelow;    ///< Auto threshold, width/height in thousandths.
     UNIXNU_THEME       Theme;
@@ -9493,11 +9655,11 @@ index 0e134ef..6710861 100644
     // Injection, after kits are merged in.
     //
 -@@ -314,6 +320,113 @@ UniXNUConfigLoad (
-+@@ -314,6 +325,150 @@ UniXNUConfigLoad (
++@@ -314,6 +326,166 @@ UniXNUConfigLoad (
     OUT UNIXNU_CONFIG   *Config
     );
   
-@@ -331,6 +1066,43 @@ index e3a1220..5094025 100644
+@@ -331,6 +1096,59 @@ index e3a1220..5094025 100644
  +  VOID
  +  );
  +
@@ -9527,6 +9689,22 @@ index 0e134ef..6710861 100644
 ++  IN OUT UNIXNU_CONFIG  *Config
 ++  );
 ++
+++BOOLEAN
+++ErhaiMenuUsesNvram (
+++  IN CONST UNIXNU_CONFIG  *Config
+++  );
+++
+++EFI_STATUS
+++ErhaiSaveMenuPrefs (
+++  IN CONST UNIXNU_CONFIG  *Config,
+++  IN     CONST CHAR8    *DefaultId,
+++  IN     BOOLEAN        RememberLast,
+++  IN     INTN           TimeoutSec,
+++  IN     UNIXNU_THEME   Theme,
+++  IN     UINT8          Lang,
+++  IN     BOOLEAN        Invert
+++  );
+++
 ++EFI_STATUS
 ++UniXNUConfigSavePrefs (
 ++  IN OUT UNIXNU_CONFIG  *Config,
@@ -9541,12 +9719,12 @@ index 0e134ef..6710861 100644
  +VOID
  +MenuCheckpoint (
  +  IN CONST CHAR8  *Message
-@@ -431,7 +1203,31 @@ index e3a1220..5094025 100644
+@@ -431,7 +1249,31 @@ index e3a1220..5094025 100644
   // ---------------------------------------------------------------------------
   // Volumes and files (Volume.c)
   // ---------------------------------------------------------------------------
 -@@ -617,6 +730,66 @@ UniXNUUiOcLikeDrawStatus (
-+@@ -326,6 +481,23 @@ UniXNUReadFile (
++@@ -326,6 +498,23 @@ UniXNUReadFile (
 +   OUT UINTN         *Size
 +   );
 + 
@@ -9570,11 +9748,11 @@ index 0e134ef..6710861 100644
 + BOOLEAN
 + UniXNUFileExists (
 +   IN EFI_HANDLE    Volume,
-+@@ -617,6 +789,230 @@ UniXNUUiOcLikeDrawStatus (
++@@ -617,6 +806,230 @@ UniXNUUiOcLikeDrawStatus (
     IN CONST CHAR16   *Text
     );
   
-@@ -474,12 +1270,30 @@ index e3a1220..5094025 100644
+@@ -474,12 +1316,30 @@ index e3a1220..5094025 100644
  +  IN UINTN          Selected
  +  );
  +
@@ -9605,7 +9783,7 @@ index 0e134ef..6710861 100644
  +VOID
  +UniXNUUiPickerDrawCountdown (
  +  IN UNIXNU_UI            *Ui,
-@@ -494,11 +1308,157 @@ index e3a1220..5094025 100644
+@@ -494,11 +1354,157 @@ index e3a1220..5094025 100644
  +UniXNUUiPickerCancelStr (
  +  VOID
  +  );
@@ -9760,20 +9938,20 @@ index 0e134ef..6710861 100644
   UniXNULogoRender (
     OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer,
 -@@ -628,22 +801,28 @@ UniXNULogoRender (
-+@@ -628,22 +1024,28 @@ UniXNULogoRender (
++@@ -628,22 +1041,28 @@ UniXNULogoRender (
   // Menu (Menu.c)
   // ---------------------------------------------------------------------------
   
-@@ -533,7 +1493,7 @@ index e3a1220..5094025 100644
+@@ -533,7 +1539,7 @@ index e3a1220..5094025 100644
   **/
   VOID
   UniXNUMenuRunTools (
 -@@ -654,16 +833,17 @@ UniXNUMenuRunTools (
-+@@ -654,16 +1056,17 @@ UniXNUMenuRunTools (
++@@ -654,16 +1073,17 @@ UniXNUMenuRunTools (
   /**
     Ask the user to confirm an entry that has a `confirm` text. Without choices only the Enter key (the power key on a device with
     hardware keys) confirms and any other key cancels. With choices, Up/Down step through them and a final Cancel (selected first),
-@@ -556,7 +1516,7 @@ index e3a1220..5094025 100644
+@@ -556,7 +1562,7 @@ index e3a1220..5094025 100644
   
   #endif
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
@@ -9782,7 +9960,7 @@ index 0e134ef..6710861 100644
  --- a/package/UniXNUPkg/Library/UniXNULib/Main.c
  +++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
  @@ -57,10 +57,10 @@ UniXNURun (
-@@ -607,7 +1567,7 @@ index c54a57a..8eb5ef2 100644
+@@ -607,7 +1613,7 @@ index c54a57a..8eb5ef2 100644
           continue;
         }
   
@@ -9791,7 +9969,7 @@ index 0e134ef..6710861 100644
   
       if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionTools)) {
         UniXNUMenuRunTools (&Ui, &Config);
-@@ -617,6 +1577,7 @@ index c54a57a..8eb5ef2 100644
+@@ -617,6 +1623,7 @@ index c54a57a..8eb5ef2 100644
       }
   
  +    ErhaiTouchRelease ();
@@ -9799,7 +9977,7 @@ index 0e134ef..6710861 100644
       Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
       if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
         return EFI_SUCCESS;
-@@ -637,18 +1598,20 @@ index c54a57a..8eb5ef2 100644
+@@ -637,18 +1644,20 @@ index c54a57a..8eb5ef2 100644
     }
   }
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
@@ -9823,7 +10001,7 @@ index 0e134ef..6710861 100644
   #define SCAN_SUSPEND  0x0102
   #endif
   
-@@ -670,79 +1633,367 @@ index e3e4619..32e1838 100644
+@@ -670,79 +1679,367 @@ index e3e4619..32e1838 100644
  +  return gBS->WaitForEvent (EventCount, Events, Signaled);
  +}
  +
@@ -10256,7 +10434,7 @@ index 0e134ef..6710861 100644
  +  EFI_STATUS                     Status;
  +  EFI_EVENT                      Timer;
  +  EFI_EVENT                      Events[3];
-@@ -754,6 +2005,8 @@ index e3e4619..32e1838 100644
+@@ -754,6 +2051,8 @@ index e3e4619..32e1838 100644
  +  EFI_ABSOLUTE_POINTER_PROTOCOL  *Touch;
  +  BOOLEAN                        TouchDown;
  +  BOOLEAN                        Picker;
@@ -10265,7 +10443,7 @@ index 0e134ef..6710861 100644
  +  UINTN                          FocusCount;
  +  UINTN                          Selected;
     UINTN          Previous;
-@@ -783,7 +2036,9 @@ index e3e4619..32e1838 100644
+@@ -783,7 +2082,9 @@ index e3e4619..32e1838 100644
  +
  +  Count             = Config->EntryCount;
  +  Picker            = !IsTools && UniXNUUiPickerIsActive (Ui);
@@ -10276,7 +10454,7 @@ index 0e134ef..6710861 100644
  +  Selected          = Config->DefaultIndex;
  +  Touch             = NULL;
  +  TouchEvent        = 0;
-@@ -842,11 +2097,11 @@ index e3e4619..32e1838 100644
+@@ -842,11 +2143,11 @@ index e3e4619..32e1838 100644
     }
   
     RotateMs = Config->RotateSeconds * 1000;
@@ -10290,7 +10468,7 @@ index 0e134ef..6710861 100644
  +    Selected = CountdownTarget;
  +  }
  +
-@@ -862,7 +2117,7 @@ index e3e4619..32e1838 100644
+@@ -862,7 +2163,7 @@ index e3e4619..32e1838 100644
  -    HasInput ? L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer"
  -             : L"No input device: the default entry boots when the timer ends"
  -    );
@@ -10299,7 +10477,7 @@ index 0e134ef..6710861 100644
  +    UniXNUUiDrawStatus (
  +      Ui,
  +      1,
-@@ -873,14 +2128,14 @@ index e3e4619..32e1838 100644
+@@ -873,14 +2174,14 @@ index e3e4619..32e1838 100644
     if (Ui->Notice[0] != L'\0') {
       UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
     }
@@ -10316,7 +10494,7 @@ index 0e134ef..6710861 100644
  +    //
  +    // Touch starts behind the drawn menu, on the countdown's time. The timer starts only afterwards, so no tick that
  +    // came due meanwhile goes ahead of a key pressed meanwhile.
-@@ -924,7 +2179,7 @@ index e3e4619..32e1838 100644
+@@ -924,7 +2225,7 @@ index e3e4619..32e1838 100644
   
     UserActive      = FALSE;
     RotateAccum     = 0;
@@ -10325,7 +10503,7 @@ index 0e134ef..6710861 100644
       INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
   
       if (Second != LastShownSecond) {
-@@ -938,7 +2193,7 @@ index e3e4619..32e1838 100644
+@@ -938,7 +2239,7 @@ index e3e4619..32e1838 100644
       if (EFI_ERROR (Status)) {
         break;
       }
@@ -10334,7 +10512,7 @@ index 0e134ef..6710861 100644
         if (RemainingMs > 0) {
           RemainingMs -= TICK_MS;
           if (RemainingMs <= 0) {
-@@ -988,7 +2243,7 @@ index e3e4619..32e1838 100644
+@@ -988,7 +2289,7 @@ index e3e4619..32e1838 100644
         }
   
         if (!UserActive && (RotateMs > 0) && (Count > 1)) {
@@ -10343,7 +10521,7 @@ index 0e134ef..6710861 100644
             Selected    = (Selected + 1) % Count;
           }
         }
-@@ -1004,27 +2259,85 @@ index e3e4619..32e1838 100644
+@@ -1004,27 +2305,85 @@ index e3e4619..32e1838 100644
  +        continue;
  +      }
  +      TouchDown = TRUE;
@@ -10448,7 +10626,7 @@ index 0e134ef..6710861 100644
  +    } else if ((KeyEvent != 0) && (Signaled == KeyEvent)) {
         if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
           continue;
-@@ -1043,7 +2356,7 @@ index e3e4619..32e1838 100644
+@@ -1043,7 +2402,7 @@ index e3e4619..32e1838 100644
  -        Selected    = Config->DefaultIndex;
  +        UserActive        = TRUE;
  +        RemainingMs       = -1;
@@ -10457,7 +10635,7 @@ index 0e134ef..6710861 100644
  +        CountdownTerminal = FALSE;
  +      } else if (RemainingMs >= 0) {
  +        RemainingMs       = -1;
-@@ -1064,7 +2377,7 @@ index e3e4619..32e1838 100644
+@@ -1064,7 +2423,7 @@ index e3e4619..32e1838 100644
         } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {
           Selected = Key.UnicodeChar - L'1';
           UniXNULog ("menu: key %c, booting %u", Key.UnicodeChar, (UINT32)Selected);
@@ -10466,7 +10644,7 @@ index 0e134ef..6710861 100644
         } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
                    (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND))
         {
-@@ -1072,11 +2385,30 @@ index e3e4619..32e1838 100644
+@@ -1072,11 +2431,30 @@ index e3e4619..32e1838 100644
  +          UniXNUUiPickerToggleLang (Ui, Config, Selected);
  +          LastShownSecond = -2;
  +          continue;
@@ -10498,7 +10676,7 @@ index 0e134ef..6710861 100644
   
     gBS->SetTimer (Timer, TimerCancel, 0);
     gBS->CloseEvent (Timer);
-@@ -1099,7 +2431,7 @@ index e3e4619..32e1838 100644
+@@ -1099,7 +2477,7 @@ index e3e4619..32e1838 100644
   //
   // The Tools submenu reuses the ordinary menu loop against a temporary config
   // whose entries are the installed menu plugins plus a leading Back entry. The
@@ -10507,7 +10685,7 @@ index 0e134ef..6710861 100644
     CopyMem (SavedNotice, Ui->Notice, sizeof (SavedNotice));
     Ui->Notice[0] = L'\0';
     for ( ; ;) {
-@@ -1108,7 +2440,7 @@ index e3e4619..32e1838 100644
+@@ -1108,7 +2486,7 @@ index e3e4619..32e1838 100644
       if ((Selected == 0) || (Selected > PluginCount)) {
         break;
       }
@@ -10516,7 +10694,7 @@ index 0e134ef..6710861 100644
   
   BOOLEAN
   UniXNUMenuConfirm (
-@@ -1151,14 +2483,14 @@ index e3e4619..32e1838 100644
+@@ -1151,14 +2529,14 @@ index e3e4619..32e1838 100644
  +  *Choice   = 0;
  +  Touch     = NULL;
  +  TouchDown = FALSE;
@@ -10533,7 +10711,7 @@ index 0e134ef..6710861 100644
   
     UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
     UniXNUUiDrawStatus (Ui, 0, Line);
-@@ -1220,7 +2552,7 @@ index e3e4619..32e1838 100644
+@@ -1220,7 +2598,7 @@ index e3e4619..32e1838 100644
  -      UniXNUUiDrawStatus (Ui, 1, L"");
  +    if (NeedsRedraw) {
  +      if (Items > 0) {
@@ -10542,7 +10720,7 @@ index 0e134ef..6710861 100644
  +        UnicodeSPrint (Line, sizeof (Line), L"<  %s  >", (Shown + 1 == Items) ? CancelStr : Entry->ConfirmTitles[Shown]);
  +        UniXNUUiDrawStatus (Ui, 1, Line);
  +      } else {
-@@ -1256,8 +2588,20 @@ index e3e4619..32e1838 100644
+@@ -1256,8 +2634,20 @@ index e3e4619..32e1838 100644
  +        continue;
  +      }
  +      TouchDown = TRUE;
@@ -10565,7 +10743,7 @@ index 0e134ef..6710861 100644
  +      ZeroMem (&Key, sizeof (Key));
  +      if (Za == PICKER_CFM_PREV) {
  +        Key.ScanCode = SCAN_UP;
-@@ -1289,7 +2633,7 @@ index e3e4619..32e1838 100644
+@@ -1289,7 +2679,7 @@ index e3e4619..32e1838 100644
           continue;
         }
       }
@@ -10574,7 +10752,7 @@ index 0e134ef..6710861 100644
       if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
         if (Items > 0) {
           if (Shown + 1 == Items) {
-@@ -1315,39 +2659,49 @@ index e3e4619..32e1838 100644
+@@ -1315,39 +2705,49 @@ index e3e4619..32e1838 100644
  +  return Confirmed;
   }
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Ui.c b/package/UniXNUPkg/Library/UniXNULib/Ui.c
@@ -10631,7 +10809,7 @@ index 0e134ef..6710861 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawFrame (Ui, Config);
  +    return;
-@@ -1356,10 +2710,15 @@ index 30cbb96..ef206f2 100644
+@@ -1356,10 +2756,15 @@ index 30cbb96..ef206f2 100644
     if (Ui->Theme == UniXNUThemeOcLike) {
       UniXNUUiOcLikeDrawFrame (Ui, Config);
       return;
@@ -10648,7 +10826,7 @@ index 0e134ef..6710861 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawEntry (Ui, Config, Index, Selected);
  +    return;
-@@ -1368,10 +2727,15 @@ index 30cbb96..ef206f2 100644
+@@ -1368,10 +2773,15 @@ index 30cbb96..ef206f2 100644
     if (Index >= Ui->VisibleRows) {
       return;
     }
@@ -10665,7 +10843,7 @@ index 0e134ef..6710861 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawStatus (Ui, Line, Text);
  +    return;
-@@ -1381,14 +2745,15 @@ index 30cbb96..ef206f2 100644
+@@ -1381,14 +2791,15 @@ index 30cbb96..ef206f2 100644
       UniXNUUiOcLikeDrawStatus (Ui, Line, Text);
       return;
  diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
@@ -10683,7 +10861,7 @@ index 0e134ef..6710861 100644
     Volume.c
  +  ErhaiBootBridge.c
  +  ErhaiTouch.c
-@@ -1411,7 +2776,7 @@ index 2128590..e35ae48 100644
+@@ -1411,7 +2822,7 @@ index 2128590..e35ae48 100644
     MemoryAllocationLib
     PcdLib
     PrintLib
@@ -10692,7 +10870,7 @@ index 0e134ef..6710861 100644
     gEfiFileInfoGuid                ## CONSUMES
     gFdtTableGuid                   ## SOMETIMES_CONSUMES ## SOMETIMES_PRODUCES
     gLinuxEfiInitrdMediaGuid        ## SOMETIMES_PRODUCES
-@@ -1419,3 +2784,358 @@ index 2128590..e35ae48 100644
+@@ -1419,3 +2830,358 @@ index 2128590..e35ae48 100644
     gUniXNUBlockSliceGuid        ## SOMETIMES_PRODUCES
   
   [Protocols]

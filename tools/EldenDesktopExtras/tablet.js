@@ -683,6 +683,7 @@ try {
 // Use the same Dock on the desktop and inside an app. Temporary reveals expire.
 var dock = (function(){
     var ready=false, until=0, pending, expiry, lastPid=-1, finderCheck
+    var active=false, originalAutoHide=null, managedAutoHide=null
     try {
         ObjC.bindFunction("CoreDockGetAutoHideEnabled",["bool",[]])
         ObjC.bindFunction("CoreDockSetAutoHideEnabled",["void",["bool"]])
@@ -699,23 +700,43 @@ var dock = (function(){
         }
         return true
     }
-    function sync() {
-        pending=null
+    function clearTimers() {
+        if (pending) pending.invalidate
         if (finderCheck) finderCheck.invalidate
-        finderCheck=null
-        if (!ready || sleeping || locked() || Number($.NSScreen.screens.count)!==1) return
+        pending=finderCheck=null
+    }
+    function setActive(enabled) {
+        active=ready && enabled
+        if (active) return
+        clearTimers()
+        if (expiry) expiry.invalidate
+        expiry=null
+        until=0
+        if (managedAutoHide!==originalAutoHide && $.CoreDockGetAutoHideEnabled()===managedAutoHide) {
+            $.CoreDockSetAutoHideEnabled(originalAutoHide)
+        }
+        originalAutoHide=managedAutoHide=null
+    }
+    function sync() {
+        clearTimers()
+        if (!active || sleeping || locked() || Number($.NSScreen.screens.count)!==1) return
         var app=workspace.frontmostApplication
         if (!app || Number(app.activationPolicy)!==0 || ObjC.unwrap(app.bundleIdentifier)===keyboardID) return
         var isFinder=ObjC.unwrap(app.bundleIdentifier)==="com.apple.finder"
         if (isFinder) finderCheck=timer(1.2,"dockSync:")
         var hidden=Date.now()>=until && !onDesktop(app)
-        if ($.CoreDockGetAutoHideEnabled()!==hidden) $.CoreDockSetAutoHideEnabled(hidden)
+        var current=$.CoreDockGetAutoHideEnabled()
+        // A change made in System Settings supersedes the saved preference.
+        if (current!==managedAutoHide) originalAutoHide=managedAutoHide=null
+        if (current===hidden) return
+        // CoreDock persists this setting after the strip exits.
+        if (originalAutoHide===null) originalAutoHide=current
+        $.CoreDockSetAutoHideEnabled(hidden)
+        managedAutoHide=hidden
     }
     function schedule(){
-        if (pending) pending.invalidate
-        if (finderCheck) finderCheck.invalidate
-        finderCheck=null
-        if(!sleeping && strip) pending=timer(0.22,"dockSync:")
+        clearTimers()
+        if(active && !sleeping && strip) pending=timer(0.22,"dockSync:")
     }
     function cancel(){
         if (expiry) expiry.invalidate
@@ -730,7 +751,7 @@ var dock = (function(){
         schedule()
     }
     function revealDock(){
-        if (!ready || !panel || sleeping || locked()) return false
+        if (!active || !panel || sleeping || locked()) return false
         if (until>Date.now()) {cancel();return true}
         if (onDesktop(workspace.frontmostApplication)) {library.open();return true}
         until=Date.now()+5400
@@ -739,7 +760,7 @@ var dock = (function(){
         schedule()
         return true
     }
-    return {sync:sync,front:front,cancel:cancel,reveal:revealDock}
+    return {sync:sync,front:front,cancel:cancel,reveal:revealDock,setActive:setActive}
 })()
 
 function tabletScreen(){
@@ -2269,6 +2290,7 @@ function layout() {
     var frame = screen.frame
     var secure = locked()
     surfaceEnabled = gestureOn()
+    dock.setActive(surfaceEnabled && Number(screens.count)===1)
     if (surfaceEnabled) {
         pull.layout(screen,secure)
         corners.layout(screen,secure)
@@ -2362,16 +2384,16 @@ function fitFront() {
 }
 
 function suspendStrip() {
+    sleeping = true
+    dock.setActive(false)
     stageFit.stop()
     inputAssist.stop()
     library.close()
     corners.hide()
-    dock.cancel()
     pull.hide()
     navigation.reset()
     returningApp = null
     pinyin.close()
-    sleeping = true
     if (fadeTimer) fadeTimer.invalidate
     fadeTimer = null
     handle.alphaValue = 0
@@ -2518,10 +2540,8 @@ function run() {
     strip = $.Y700StripView.alloc.initWithFrame(bounds)
     buildHandle()
     buildMenu()
-    if (desktopRole) {
-        $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(
-            strip, "sleep:", $.NSApplicationWillTerminateNotification, $())
-    }
+    $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(
+        strip, "sleep:", $.NSApplicationWillTerminateNotification, $())
     gestureWatch = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(
         1,strip,"gestureSync:",null,true)
     $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(strip, "changed:",

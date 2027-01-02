@@ -2284,6 +2284,18 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         ufs_sec = vr._extract_patch_section(patch_text, "drivers/soc/ufs/NativeUfs.cpp") or ""
         self.assertIn("native_ufs_esp_rw_active", ufs_sec, "v0.15.0 NativeUfs.cpp missing OTA lease export")
 
+    def test_mirror_flip_geometry(self) -> None:
+        self._assert_host_suites_wired("gop_host", "dpu_flip_host")
+        patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.1.0-elden")
+        base = "drivers/soc/display/NativeGopDisplay/"
+        display = vr._extract_patch_section(patch, base + "NativeGopDisplay.cpp")
+        scale = vr._extract_patch_section(patch, base + "GopScale.h")
+        tests = vr._extract_patch_section(patch, base + "tests/gop_host.cpp")
+        self.assertIn("const auto mode = modeSize();", display)
+        self.assertIn("gopscale::setFlipGeometry(*request, *geometry, mode.width, mode.height);", display)
+        self.assertIn("destInside(dest, gopcompose::panelRect(width, height))", scale)
+        self.assertIn("testMirrorFlipGeometry();", tests)
+
     def test_display_input_routing(self) -> None:
         self._assert_host_suites_wired("usb_host_mux", "touch_display_sync")
         patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.0.0-elden")
@@ -2294,12 +2306,76 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("snap1.usbEnumerated = usbDevices(&vidPid) != 0", usb)
         self.assertIn("muxDec.deadline(session, session2)", usb)
         self.assertIn("testDisplayPortAndMouse();", patch)
-        self.assertIn("testExternalDisplayPublishesFirst();", patch)
+        for baseline in ("v1.0.0-elden", "v1.1.0-elden"):
+            touch = vr.load_elden_patch_text(REPO_ROOT / "patches" / baseline)
+            driver = vr._extract_patch_section(touch, "drivers/board/erhai/touch/Nt36536.cpp")
+            self.assertIn("testExternalDisplayPublishesFirst();", touch)
+            self.assertIn("testPenFollowsInternalPanel();", touch)
+            self.assertIn("publishPen(uuid)", driver)
+            self.assertIn("sm8750touch::updateScreenDisplayUuid(pen, penEventService, uuid);", driver)
         pwr = vr._extract_patch_section(patch, "drivers/soc/power/ErhaiPower.cpp") or ""
         self.assertIn("UsbcPresence::mapPhysical", pwr)
         check = (REPO_ROOT / "scripts/tablet_selfcheck.py").read_text()
-        self.assertIn("ioreg -rk sm8750-display-power-messages", check)
+        self.assertIn("ioreg -rc NativeGopDisplay -d 1", check)
         self.assertNotIn("grep IOMFBUUID | head", check)
+
+    def test_selfcheck_internal_panel_power(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("panel_check", REPO_ROOT / "scripts/tablet_selfcheck.py")
+        sc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sc)
+        external = (
+            '+-o NativeGopDisplay  <class NativeGopDisplay, id 1>\n'
+            '  "IOMFBUUID" = "DP"\n  "sm8750-display-power" = Yes\n'
+            '  "NativeGopDisplayRole" = "external"\n'
+        )
+        legacy = (
+            '+-o NativeGopDisplay  <class NativeGopDisplay, id 2>\n'
+            '  "IOMFBUUID" = "PANEL"\n  "sm8750-display-power" = No\n  "external" = Yes\n'
+        )
+        marker = '  "sm8750-display-power-messages" = Yes\n'
+        panel = legacy + marker
+        select = sc.internal_display_properties
+        self.assertEqual(select(external + legacy)["IOMFBUUID"], "PANEL")
+        self.assertEqual(select(legacy.replace("PANEL", "OLD") + panel)["IOMFBUUID"], "PANEL")
+        for invalid in (external, external + marker, legacy + legacy, legacy + marker.replace("Yes", "No")):
+            self.assertEqual(select(invalid), {})
+
+        # Exercise the actual grep filter, including the boundary between two services.
+        sample = subprocess.check_output(
+            ["sh", "-c", "ioreg() { cat; }\n" + sc.DISPLAY_POWER_CMD],
+            input=external + marker + panel, text=True,
+        )
+        sections = {
+            "DISP_PWR": sample,
+            "TOUCH_BB": '"ErhaiTouchNativeDisplayIntegrated" = Yes\n"ErhaiTouchNativeDisplayUUID" = "PANEL"',
+            "REFRESHD": "REFRESHD_UP",
+            "REFRESHD_WS": '"CurrentInfo" => {\n"Hz" => 120\n"UUID" => "PANEL"',
+        }
+
+        def usb(_dev, cmd, timeout):
+            self.assertLess(len(f"{cmd}; printf 'SC_%s_END\\n' 99999\r"), 220)
+            if cmd == sc.DISPLAY_POWER_CMD:
+                return sample
+            key = re.search(r"@@(\w+)@@", cmd)
+            if not key:
+                return ""
+            if key[1] == "DISP_PWR":
+                self.assertIn(sc.DISPLAY_POWER_CMD, cmd)
+            return f"@@{key[1]}@@\r\n{sections.get(key[1], '')}\r\nSC_123_END"
+
+        report = mock.Mock()
+        with (mock.patch.object(sc, "usb_shell_exec", side_effect=usb),
+              mock.patch.object(sc.sys, "argv", ["tablet_selfcheck.py", "--keep-awake"]),
+              mock.patch("builtins.print") as output):
+            sc.run_live_checks(report, __file__, "example.org")
+            report.fail.assert_any_call("Display power", "sm8750-display-power = No")
+            report.ok.assert_any_call("BackBoard direct-touch UUID binding", mock.ANY)
+            report.ok.assert_any_call("Refresh daemon & lockscreen sync", mock.ANY)
+            self.assertEqual(sc.main(), 0)
+            output.assert_called_with('"sm8750-display-power" =', "No")
 
     def test_dpu_ext_vig_and_nv12_invariants(self) -> None:
         self._assert_host_suites_wired("dpu_external_host", "dpu_yuv_host")
@@ -2871,6 +2947,9 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
         self.assertEqual(sc.evaluate_unlock_hygiene("NO_UNLOCK")[0], "skip")
         self.assertEqual(sc.evaluate_unlock_hygiene('  "vaultPresent": false\n')[0], "ok")
+        for field in ('  "authdbEnabled": null', ''):
+            result = sc.evaluate_unlock_hygiene(f'  "vaultPresent": true,\n{field}\nlock=1')
+            self.assertEqual(result, ("warn", "EldenUnlock login provider unavailable"))
         self.assertEqual(
             sc.evaluate_unlock_hygiene(
                 '  "authdbEnabled": true,\n  "autoLoginEnabled": false,\n  "vaultPresent": true,\n  "vaultCorrupt": false,\nlock=1'

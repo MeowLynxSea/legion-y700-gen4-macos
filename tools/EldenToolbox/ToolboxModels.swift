@@ -210,7 +210,7 @@ struct ToolRecord: Identifiable, Sendable {
 
 enum PermissionStatus: String, Sendable, Equatable {
     case missing        // Required / active feature blocked -> needs user action
-    case needsSetup     // Installed component not yet configured/enabled (e.g. AuthDB off)
+    case needsSetup     // Installed component needs setup or repair
     case optional       // Optional enhancement not enabled yet
     case unknown        // Binary too old or could not confirm; provide settings jump
     case granted        // Authorized & active
@@ -254,6 +254,8 @@ enum SettingsTarget: Equatable, Sendable {
     case automation
     case camera
     case loginItems
+    case usersGroups
+    case lockScreen
     case unlockApp
     case keyboardRequestAccessibility
     case toolsPage
@@ -271,6 +273,10 @@ enum SettingsTarget: Equatable, Sendable {
             return "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
         case .loginItems:
             return "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+        case .usersGroups:
+            return "x-apple.systempreferences:com.apple.Users-Groups-Settings.extension"
+        case .lockScreen:
+            return "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"
         case .unlockApp, .toolsPage, .enableDaemon:
             return nil
         }
@@ -283,7 +289,7 @@ enum SettingsTarget: Equatable, Sendable {
         case .automation: return "去授权"
         case .camera: return "去授权"
         case .loginItems: return "去开启"
-        case .unlockApp: return "去设置"
+        case .usersGroups, .lockScreen, .unlockApp: return "去设置"
         case .toolsPage: return "去修复"
         case .enableDaemon: return "开启服务"
         }
@@ -345,6 +351,7 @@ struct UnlockDaemonSnapshot: Decodable, Sendable {
     let ok: Bool?
     let authdbEnabled: Bool?
     let autoLoginEnabled: Bool?
+    let nativeLoginKeyboardEnabled: Bool?
     let vaultPresent: Bool?
     let vaultCorrupt: Bool?
     let pinEnabled: Bool?
@@ -353,6 +360,16 @@ struct UnlockDaemonSnapshot: Decodable, Sendable {
     let faceEnrolled: Bool?
     let faceReady: Bool?
     let username: String?
+
+    var lockScreenText: String {
+        guard ok == true, let authdbEnabled else { return "待确认" }
+        return authdbEnabled ? "已接管" : "原生锁屏"
+    }
+
+    var autoLoginText: String {
+        guard ok == true, let autoLoginEnabled else { return "待确认" }
+        return autoLoginEnabled ? "已开启" : "已关闭"
+    }
 }
 
 enum DeviceIdentityStatus: String, Sendable, Equatable {
@@ -827,7 +844,7 @@ enum PermissionEvaluator {
                 target: .toolsPage,
                 revealPath: nil
             ))
-        } else if !input.unlockDaemonRunning {
+        } else if !input.unlockDaemonRunning || input.unlockStatus?.ok != true {
             if !input.unlockDaemonPlistExists && !input.unlockDaemonDisabled {
                 items.append(PermissionItem(
                     id: "unlock_authdb",
@@ -836,7 +853,7 @@ enum PermissionEvaluator {
                     title: "解锁后台服务",
                     status: .missing,
                     required: true,
-                    impact: "elden-unlockd 尚未注册，请到「组件与自启」页修复触控锁屏",
+                    impact: "解锁服务尚未注册，请到「组件与自启」修复触控锁屏",
                     howToFix: "组件与自启 → 修复",
                     target: .toolsPage,
                     revealPath: unlockRevealPath
@@ -849,7 +866,7 @@ enum PermissionEvaluator {
                     title: "解锁后台服务",
                     status: .optional,
                     required: false,
-                    impact: "elden-unlockd 开机自启已关闭，开启后即可设置触控锁屏",
+                    impact: "解锁服务已停用，开启后即可设置触控锁屏",
                     howToFix: "开启解锁后台服务",
                     target: .enableDaemon(.unlock),
                     revealPath: unlockRevealPath
@@ -869,17 +886,37 @@ enum PermissionEvaluator {
                 ))
             }
         } else if let u = input.unlockStatus {
-            let hasSecret = (u.pinEnabled == true) || (u.patternEnabled == true)
+            let status: PermissionStatus
+            let impact: String
+            if !input.unlockPluginInstalled {
+                status = .missing
+                impact = "缺少登录窗口插件，请到「组件与自启」修复触控锁屏"
+            } else if u.vaultCorrupt == true {
+                status = .unknown
+                impact = "无法读取原有解锁配置，已停止更改"
+            } else if let enabled = u.authdbEnabled {
+                status = enabled ? .granted : .optional
+                if enabled {
+                    impact = "已接管锁屏与开机登录"
+                } else if u.nativeLoginKeyboardEnabled == true {
+                    impact = "原生锁屏可用屏幕键盘输入账户密码，也可以设置 PIN 或手势"
+                } else {
+                    impact = "当前使用原生锁屏，可在解锁设置中启用触控锁屏"
+                }
+            } else {
+                status = .unknown
+                impact = "无法确认登录窗口状态，请刷新解锁设置"
+            }
             items.append(PermissionItem(
                 id: "unlock_authdb",
                 category: .systemFeature,
                 toolName: "触控锁屏",
                 title: "登录窗口接管",
-                status: u.authdbEnabled == true ? .granted : .needsSetup,
-                required: true,
-                impact: u.authdbEnabled == true ? "已接管锁屏与开机登录" : (hasSecret ? "开启后替代原生锁屏" : "设置数字或手势密码并接管锁屏"),
-                howToFix: "解锁设置",
-                target: .unlockApp,
+                status: status,
+                required: status.needsAttention,
+                impact: impact,
+                howToFix: input.unlockPluginInstalled ? "解锁设置" : "组件与自启 → 修复",
+                target: input.unlockPluginInstalled ? .unlockApp : .toolsPage,
                 revealPath: unlockRevealPath
             ))
 

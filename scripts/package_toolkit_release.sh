@@ -11,7 +11,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v1.1.3-elden"
+VERSION="v1.1.4-elden"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 NPU=0
@@ -56,7 +56,7 @@ if (manifest.get("upstream_commit") != "7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0
         manifest.get("npu") != {"abi": 1, "default_enabled": False}):
     raise SystemExit("Expected matching pack-npu archives in --out")
 PYTHON
-  if [ "$VERSION" = "v1.1.3-elden" ]; then VERSION=v1.1.3-elden-toolkit-npu; fi
+  if [ "$VERSION" = "v1.1.4-elden" ]; then VERSION=v1.1.4-elden-toolkit-npu; fi
 fi
 if [[ "$VERSION" == v0.17.* ]]; then
   if [ "$NPU" -eq 1 ]; then
@@ -175,6 +175,7 @@ echo "==> [2/4] Copying companion LaunchDaemon/Agent plists, read-only diagnosti
 cp "$REPO_ROOT/tools/install_elden_toolkit.sh" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/elden_codesign.sh" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/EldenLockSwitch.h" "$STAGE/tools/"
+cp "$REPO_ROOT/tools/EldenInternalDisplay.h" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/EldenCenter/org.elden.EldenCenter.plist" "$STAGE/tools/EldenCenter/"
 cp "$REPO_ROOT/tools/EldenOta/org.elden.boot-healthy.plist" "$STAGE/tools/EldenOta/"
 cp "$REPO_ROOT/tools/EldenOta/elden-self-update.py" "$STAGE/tools/EldenOta/"
@@ -459,9 +460,7 @@ EOF
 
 ### 已装 macOS 27.3
 
-1. 在平板上下载本页的 **EldenCenter** 独立压缩包，或在原有工具箱中打开「组件与自启」→「一键对齐」；系统会自动平滑合并旧版状态栏、软键盘和工具箱为单一的 **EldenCenter** 应用，保留原有权限、自启与锁屏设置。
-2. 打开 **EldenCenter** →「系统更新」即可在原生图形窗口中直接下载并更新底层系统，全程显示实时下载进度，自动选择最快镜像源，并在更新系统时自动同步配套软件。
-3. 写入完成后按提示重启即可生效；如果此前是双系统用户，也可以在电脑向导里直接一键无损升级开机双系统引导，无需清除安卓数据。
+打开 **EldenCenter → 系统更新**，按提示下载、安装并重启。还在使用旧工具箱的用户可先打开「组件与自启」→「一键对齐」，或下载独立的 **EldenCenter** 压缩包。
 
 ### 首次安装
 
@@ -469,18 +468,21 @@ EOF
 
 ### 这次更新
 
-- **全新单应用架构与插件中心（EldenCenter）**：把状态栏控制中心、设置管理页、浮动软键盘、虚拟触控板与锁屏设置整合进同一个应用，系统设置只需授权一次，跨版本更新自动保留权限；内置离线语音输入和屏幕旋转方向提示，并支持在插件管理页安装与开关扩展插件。
-- **原生图形界面系统更新与 5 源自动测速**：机内系统更新告别黑框终端，改用带动画与实时进度条的原生更新窗口，自动并发测速并在公益站、国内加速节点与直连之间无缝切换；电脑向导新增双系统开机引导一键无损升级。
-- **双 USB-C 并发充电与短边口连电脑、分体软键盘与启动菜单升级**：支持长边口接 68W 快充的同时用短边口连接电脑传输数据；浮动软键盘新增双拇指分体模式；开机启动菜单支持记住上次进入的系统、10 秒倒计时与可视化设置页。
-- **底层驱动升级至 v1.1.0 并完善设备身份与锁屏衔接**：同步最新底层硬件驱动；补齐本机独立设备身份后，原有的 PIN 码、手势图案、人脸解锁及管理员人脸授权都会在首次解锁时自动无缝迁移，不再需要重新录入。系统底层构建基于实机验收基线 \`b80c3c3f\`，完整真机整机回归测试待后续真机验证确认。
+- 修复 3K 启动菜单修改倒计时等设置后提示「保存失败」的问题。
+- 新装系统在设置触控解锁前就能使用原生登录键盘。修正屏幕亮着时，人脸设置仍提示无法确认桌面状态的问题。
+- 修正外屏镜像时画面拉伸、鼠标指向和实际点击位置错开的情况。外屏作为主屏时，手写笔仍跟随平板内屏。
+- 插件商店会标明已安装的插件。插件面板可以拖动、关闭和单独置顶，再次打开会回到前台。
+- 安装向导支持自动测速和手动换源。镜像同步落后时会核对发布包，只有慢速线路可用时也能继续下载。
+
+本版沿用实机验收基线 \`b80c3c3f\`，本批改动仍在进行整机测试。
 
 ### Plain-Language Summary
 
-On an existing macOS 27.3 installation, download the standalone **EldenCenter** zip (or choose **组件与自启 → 一键对齐** in your existing Toolbox) to smoothly migrate into the unified **EldenCenter** app while keeping your permissions, autostart, and lockscreen settings. Then open **系统更新** to update the system through the new native graphical updater with automatic mirror speed selection and companion software sync. For a first installation, download **EldenWizard** for your computer and back up Android data before repartitioning.
+Use **EldenCenter → System Update** on macOS 27.3. For a first installation, download **EldenWizard** for your computer and back up Android data before repartitioning.
 
-This release introduces the unified single-app **EldenCenter** with a plugin hub (including built-in offline voice input and rotation HUD), replaces the terminal updater with a native graphical updater with 5-source auto-failover, adds lossless one-click dual-boot stage0 upgrades, brings dual USB-C concurrent charging with short-edge PC data mode, adds a split-thumb floating keyboard layout, adds boot-menu last-OS memory with a 10-second timeout and settings page, upgrades the underlying drivers to v1.1.0, and seamlessly migrates existing PIN, gesture, face unlock, and admin face grants when activating a permanent device identity.
+This build addresses boot menu save failures, missing login keyboards on fresh installs, and face settings reporting an unavailable desktop while the screen is on. It corrects pointer alignment on mirrored displays and keeps pen input on the tablet. The store marks installed plugins. Panels can be moved, closed, brought forward and pinned individually. The installer checks mirror downloads against the published release and retries slow routes.
 
-The macOS 27.3 kernel payload builds on the system verified against hardware baseline \`b80c3c3f\` with the v1.1.0 driver updates included. Full end-to-end hardware regression testing for this release is pending.
+The base system was verified against hardware baseline \`b80c3c3f\`. Testing of this build is in progress.
 
 ### 文件校验值（SHA-256）
 

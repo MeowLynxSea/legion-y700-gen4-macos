@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import re
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -436,6 +437,26 @@ class TestEldenWizardCore(unittest.TestCase):
             result = network.probe_mirrors(tag=tag, required=required)
             self.assertEqual({r["mode"] for r in result if r["ok"]}, {"official", "wget_la"})
 
+    def test_probe_timeout_does_not_block_cli_exit(self):
+        # A DNS lookup can outlive the socket timeout. Exercise interpreter exit too.
+        script = """
+import functools, sys, threading
+from unittest import mock
+import elden
+
+blocked = threading.Event()
+elden.probe_mirrors = functools.partial(elden.probe_mirrors, timeout_s=0.1)
+with mock.patch("urllib.request.OpenerDirector.open", side_effect=lambda *a, **kw: blocked.wait(30)):
+    sys.exit(elden.main(["--work-dir", sys.argv[1], "--probe-mirrors"]))
+"""
+        with tempfile.TemporaryDirectory() as td:
+            result = subprocess.run([sys.executable, "-c", script, td], cwd=REPO_ROOT,
+                                    capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        probes = json.loads(result.stdout)
+        self.assertEqual(len(probes), 5)
+        self.assertTrue(all(not row["ok"] and row["error"] == "测速超时" for row in probes))
+
     def test_auto_installer_route_reuses_fallback_without_changing_saved_mode(self):
         data = b"verified installer"
         digest = hashlib.sha256(data).hexdigest()
@@ -466,6 +487,79 @@ class TestEldenWizardCore(unittest.TestCase):
             self.assertEqual(wiz.WizardState.load(Path(td)).mirror_mode, "auto")
             self.assertNotIn("_auto_mirror", json.loads(state.save().read_text()))
             self.assertNotIn("official", network.candidate_mirror_modes(state, "https://github.com/foo/bar"))
+
+    _upstream_test_pin = hashlib.sha256(f"0 {hashlib.sha256(b'right').hexdigest()} file\0".encode()).hexdigest()
+
+    @staticmethod
+    def _upstream_tar(path, data, *, root="pinned-source", mode=0o644):
+        with tarfile.open(path, "w:gz") as archive:
+            member = tarfile.TarInfo(f"{root}/file")
+            member.mode = mode
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+
+    def test_auto_upstream_falls_back_to_archive_only_on_network_failure(self):
+        probes = [
+            {"mode": "official", "ok": True, "latency_ms": 1},
+            {"mode": "ghproxy_org", "ok": False, "latency_ms": 2},
+            {"mode": "wget_la", "ok": True, "latency_ms": 3},
+        ]
+        def clone_fails(cmd, **kwargs):
+            self.assertEqual(cmd[-2], "https://wget.la/" + upstream.UPSTREAM_GIT_URL)
+            Path(cmd[-1]).mkdir()
+            raise subprocess.CalledProcessError(128, cmd)
+
+        def fetch_archive(url, dst, **kwargs):
+            self._upstream_tar(dst, b"wrong" if url.startswith("https://wget.la/") else b"right")
+
+        with (tempfile.TemporaryDirectory() as td,
+              mock.patch.object(upstream, "UPSTREAM_TREE_SHA256", self._upstream_test_pin),
+              mock.patch.object(upstream, "PATCH_SERIES_DIR", Path(td)),
+              mock.patch.object(upstream, "_has_working_git", return_value=True),
+              mock.patch.object(upstream, "run_cmd", side_effect=clone_fails) as run,
+              mock.patch.object(network, "probe_mirrors", return_value=probes),
+              mock.patch.object(network, "_download_with_progress", side_effect=fetch_archive) as download):
+            state = wiz.WizardState(work_dir=td, mirror_mode="auto")
+            network.prepare_auto_mirror(state, "latest", releases.PREBUILT_REQUIRED_FILES)
+            (Path(td) / "series").write_text("")
+            run.side_effect = subprocess.CalledProcessError(1, ["git", "apply", "broken.patch"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                upstream.ensure_patched_upstream(state)
+            download.assert_not_called()
+            cache = Path(td) / "upstream" / f"onepluspad-2pro-macos-{upstream.UPSTREAM_PINNED_COMMIT[:12]}.tar.gz"
+            self._upstream_tar(cache, b"old cache")
+            run.side_effect = clone_fails
+            target = upstream.ensure_patched_upstream(state)
+            self.assertEqual((target / "file").read_bytes(), b"right")
+            self.assertTrue(upstream._pinned_upstream_tarball(cache))
+            self.assertEqual([call.args[0] for call in download.call_args_list], [
+                "https://wget.la/" + upstream.UPSTREAM_TARBALL_URL,
+                "https://gh-proxy.org/" + upstream.UPSTREAM_TARBALL_URL,
+            ])
+            self.assertEqual(state._auto_mirror, "official")
+
+    def test_upstream_rechecks_old_cache_and_accepts_repacked_source(self):
+        with (tempfile.TemporaryDirectory() as td,
+              mock.patch.object(upstream, "PATCH_SERIES_DIR", Path(td)),
+              mock.patch.object(upstream, "UPSTREAM_TREE_SHA256", self._upstream_test_pin)):
+            (Path(td) / "series").write_text("")
+            state = wiz.WizardState(work_dir=td, mirror_mode="offline")
+            cache = Path(td) / "upstream"
+            stamp = upstream._source_stamp(REPO_ROOT / "boards/elden", [])
+            old = cache / f"onepluspad-2pro-macos-{stamp[:16]}"
+            old.mkdir(parents=True)
+            (old / ".elden-wizard-stamp").write_text(stamp)
+            archive = cache / f"onepluspad-2pro-macos-{upstream.UPSTREAM_PINNED_COMMIT[:12]}.tar.gz"
+            for data, mode in ((b"wrong", 0o644), (b"right", 0o755)):
+                self._upstream_tar(archive, data, mode=mode)
+                with self.assertRaisesRegex(RuntimeError, "离线"):
+                    wiz.ensure_patched_upstream(state, prefer_tarball=True)
+            self._upstream_tar(archive, b"right", root="repacked", mode=0o664)
+            target = wiz.ensure_patched_upstream(state, prefer_tarball=True)
+            self.assertEqual((target / "file").read_bytes(), b"right")
+            self.assertEqual((target / ".elden-wizard-stamp").read_text().strip(), stamp)
+            self.assertNotEqual(target, old)
+            self.assertTrue(old.is_dir())
 
     def test_auto_upstream_git_uses_eligible_mirror_for_clone_and_fetch(self):
         st = wiz.WizardState(mirror_mode="auto")
@@ -502,6 +596,99 @@ class TestEldenWizardCore(unittest.TestCase):
             opener.return_value.open.side_effect = TimeoutError
             self.assertEqual(releases._prebuilt_sources(st, None)[0], "latest")
 
+    def test_auto_prebuilt_pins_github_checksums_across_boot_macos_and_linux(self):
+        tag = "v1.1.3-elden"
+        boot = "elden-prebuilt-boot.tar.zst"
+        mac_sums = releases.PREBUILT_REQUIRED_FILES[0]
+        linux_sums, linux_manifest, linux_archive = releases.LINUX_PREBUILT_REQUIRED_FILES
+
+        def files(payload):
+            mac = {name: payload for name in releases.PREBUILT_REQUIRED_FILES[2:]}
+            mac["prebuilt-manifest.json"] = json.dumps({"release_tag": tag}).encode()
+            linux = {linux_archive: payload, linux_manifest: json.dumps({
+                "version": "v1.0.3-elden", "zero_proprietary_firmware": True,
+                "archive": {"sha256": hashlib.sha256(payload).hexdigest()},
+            }).encode()}
+            for name, group in ((mac_sums, mac), (linux_sums, linux)):
+                group[name] = "".join(
+                    f"{hashlib.sha256(data).hexdigest()}  {filename}\n" for filename, data in group.items()
+                ).encode()
+            return {**mac, **linux}
+
+        stale, current = files(b"old"), files(b"replacement")
+        github = {"tag_name": tag, "assets": [
+            {"name": name, "digest": "sha256:" + hashlib.sha256(current[name]).hexdigest()}
+            for name in (mac_sums, linux_sums)
+        ]}
+        assets = []
+        for name, data in stale.items():
+            sha = hashlib.sha256(data).hexdigest()
+            assets.append(dict(name=name, sha256=sha, size=len(data), path=f"/downloads/{tag}/{sha}/{name}"))
+        index = json.dumps({"releases": [{"tag": tag, "assets": assets}]}).encode()
+        calls = []
+
+        def fetch(url, dst, **kwargs):
+            calls.append(url)
+            dst.write_bytes((stale if url.startswith(network.OFFICIAL_SITE) else current)[dst.name])
+
+        with (tempfile.TemporaryDirectory() as td,
+              mock.patch.object(releases, "_github_latest", return_value=github) as latest,
+              mock.patch.object(network, "probe_mirrors", return_value=[
+                  {"mode": "official", "ok": True, "latency_ms": 1}]),
+              mock.patch.object(network, "_OFFICIAL_MANIFEST_CACHE", None),
+              mock.patch.object(network, "_build_url_opener") as opener,
+              mock.patch.object(network, "_download_with_progress", side_effect=fetch),
+              mock.patch.object(releases, "run_cmd"),
+              mock.patch.object(releases, "_verify_prebuilt_boot_archive_contents",
+                                side_effect=lambda path, **kw: path)):
+            opener.return_value.open.side_effect = lambda *a, **kw: io.BytesIO(index)
+            state = wiz.WizardState(work_dir=td, mirror_mode="auto")
+            self.assertEqual(releases.ensure_prebuilt_boot_archive(state).read_bytes(), current[boot])
+            self.assertEqual(len(calls), 2)
+            latest.reset_mock()
+            dist = wiz.ensure_prebuilt_archives(state)
+            self.assertEqual((dist / boot).read_bytes(), current[boot])
+            self.assertEqual(state.prebuilt_tag, tag)
+            self.assertEqual(wiz.ensure_linux_prebuilt_archive(state).read_bytes(), current[linux_archive])
+            latest.assert_called_once_with(state)
+            self.assertTrue(all(f"/download/{tag}/" in url for url in calls))
+            self.assertEqual(state.mirror_mode, "auto")
+            self.assertNotIn("_prebuilt_release", json.loads(state.save().read_text()))
+            with self.assertRaisesRegex(RuntimeError, "检查后发生变化"):
+                wiz.ensure_prebuilt_archives(state, expected_sums_sha256=hashlib.sha256(stale[mac_sums]).hexdigest())
+
+    def test_auto_installer_legacy_release_gets_checksum_directly_from_github(self):
+        tag = "v1.1.3-elden"
+        image, sums = releases.INSTALLER_IMG_NAME, releases.INSTALLER_SHA_NAME
+        fresh = b"new installer"
+        stale = b"old installer"
+        calls = []
+
+        def fetch(url, dst, **kwargs):
+            calls.append(url)
+            data = stale if url.startswith("https://wget.la/") else fresh
+            if dst.name == sums:
+                dst.write_text(f"{hashlib.sha256(data).hexdigest()}  {image}\n")
+            else:
+                dst.write_bytes(data)
+
+        with (tempfile.TemporaryDirectory() as td,
+              mock.patch.object(releases, "_github_latest", return_value={"tag_name": tag}),
+              mock.patch.object(network, "probe_mirrors", return_value=[
+                  {"mode": "wget_la", "ok": True, "latency_ms": 1}]),
+              mock.patch.object(network, "_download_with_progress", side_effect=fetch)):
+            state = wiz.WizardState(work_dir=td, mirror_mode="auto")
+            path = wiz.ensure_on_device_installer_image(state)
+            self.assertEqual(path.read_bytes(), fresh)
+            self.assertEqual(calls, [
+                network._release_download_url(tag, sums),
+                "https://wget.la/" + network._release_download_url(tag, image),
+                "https://gh-proxy.org/" + network._release_download_url(tag, image),
+            ])
+            calls.clear()
+            self.assertEqual(wiz.ensure_on_device_installer_image(state), path)
+            self.assertEqual(calls, [network._release_download_url(tag, sums)])
+
     def test_auto_same_tag_installer_rejects_stale_mirror_digest(self):
         tag = "v1.1.3-elden"
         payload = b"replacement"
@@ -515,20 +702,23 @@ class TestEldenWizardCore(unittest.TestCase):
             else:
                 dst.write_bytes(payload)
 
-        with (tempfile.TemporaryDirectory() as td,
-              mock.patch.object(releases, "_github_latest", return_value={
-                  "tag_name": tag, "assets": [{"name": releases.INSTALLER_IMG_NAME, "digest": "sha256:" + digest}]}),
-              mock.patch.object(network, "probe_mirrors", return_value=[
-                  {"mode": "wget_la", "ok": True, "latency_ms": 1}]) as probe,
-              mock.patch.object(network, "_download_with_progress", side_effect=fetch)):
-            st = wiz.WizardState(work_dir=td, mirror_mode="auto")
-            path = releases.ensure_on_device_installer_image(st)
-            probe.assert_called_once_with(tag=tag, required=(releases.INSTALLER_SHA_NAME, releases.INSTALLER_IMG_NAME))
-            self.assertEqual(path.read_bytes(), payload)
-            self.assertEqual(len(calls), 3)
-            self.assertTrue(all(f"/download/{tag}/" in url for url in calls))
-            self.assertTrue(calls[1].startswith("https://gh-proxy.org/"))
-            self.assertEqual(st.mirror_mode, "auto")
+        for name, sha in ((releases.INSTALLER_IMG_NAME, digest),
+                          (releases.INSTALLER_SHA_NAME, hashlib.sha256(digest.encode()).hexdigest())):
+            calls.clear()
+            github = {"tag_name": tag, "assets": [{"name": name, "digest": "sha256:" + sha}]}
+            with (self.subTest(asset=name), tempfile.TemporaryDirectory() as td,
+                  mock.patch.object(releases, "_github_latest", return_value=github),
+                  mock.patch.object(network, "probe_mirrors", return_value=[
+                      {"mode": "wget_la", "ok": True, "latency_ms": 1}]) as probe,
+                  mock.patch.object(network, "_download_with_progress", side_effect=fetch)):
+                st = wiz.WizardState(work_dir=td, mirror_mode="auto")
+                path = releases.ensure_on_device_installer_image(st)
+                probe.assert_called_once_with(tag=tag, required=(releases.INSTALLER_SHA_NAME, releases.INSTALLER_IMG_NAME))
+                self.assertEqual(path.read_bytes(), payload)
+                self.assertEqual(len(calls), 3)
+                self.assertTrue(all(f"/download/{tag}/" in url for url in calls))
+                self.assertTrue(calls[1].startswith("https://gh-proxy.org/"))
+                self.assertEqual(st.mirror_mode, "auto")
 
     def test_auto_mirror_fallback_and_explicit_wizard_preferences(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.object(network, "probe_mirrors", return_value=[]) as probe:

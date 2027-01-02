@@ -41,9 +41,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BOOT_PARTITION_BYTES = 100_663_296  # 96 MiB (24,576 x 4096 B)
 MAX_PAYLOAD_BYTES = BOOT_PARTITION_BYTES - 65_536
 
-DEFAULT_RELEASE_URL = (
-    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.1.3-elden"
-)
+DEFAULT_VERSION = "v1.1.4-elden"
+RELEASE_BASE = "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download"
+DEFAULT_RELEASE_URL = f"{RELEASE_BASE}/{DEFAULT_VERSION}"
 
 # Strictly banned patterns inside the zero-proprietary-firmware initramfs staging tree
 BANNED_NAME_SUBSTRINGS = (
@@ -563,11 +563,12 @@ def build_qemu_ui_smoke_frames() -> list[tuple[str, dict, str]]:
         ("10_progress.ppm", {
             "screen": "progress", "status": status_online, "mode": "install", "sharing": True,
             "percent": 42, "stage_pct": 60, "eta_s": 420,
+            "mirror": "GitHub 直连", "automatic": True,
             "detail": "正在下载并校验预构建组件 (60%)",
             "steps": [
                 {"id": "check", "state": "done"},
-                {"id": "partition", "state": "done"},
                 {"id": "download", "state": "active"},
+                {"id": "partition", "state": "pending"},
                 {"id": "assemble", "state": "pending"},
                 {"id": "boot", "state": "pending"},
             ],
@@ -639,6 +640,10 @@ def run_qemu_ui_smoke(
             f"QEMU UI --version stamp mismatch: expected {expected_ui_src_sha256}, got {ver_out!r}"
         )
 
+    mirror_buttons = {
+        "自动": "auto", "官网": "official", "GitHub": "direct",
+        "gh-proxy.org": "ghproxy_org", "wget.la": "wget_la", "hk.gh-proxy.org": "hk_ghproxy",
+    }
     ui_script_lines: list[str] = []
     for fname, payload, expected_label in frames:
         ui_script_lines.append(json.dumps(payload, ensure_ascii=False))
@@ -647,6 +652,10 @@ def run_qemu_ui_smoke(
         # (prevents build_unknown_screen() amber fallback from masking a missing screen handler).
         if expected_label:
             ui_script_lines.append(json.dumps({"tap": expected_label}, ensure_ascii=False))
+        if payload.get("mirror"):
+            # LVGL hit-tests the label centers, so hidden or overlapping controls cannot pass by name alone.
+            for label in mirror_buttons:
+                ui_script_lines.append(json.dumps({"tap": label}, ensure_ascii=False))
     ui_script = "\n".join(ui_script_lines) + "\n"
 
     p = subprocess.run(
@@ -660,6 +669,10 @@ def run_qemu_ui_smoke(
     )
     if p.returncode != 0:
         raise RuntimeError(f"QEMU UI smoke failed: rc={p.returncode}\n{(p.stdout + p.stderr)[-800:]}")
+    actions = [json.loads(line) for line in p.stdout.splitlines()]
+    expected_actions = [{"action": "mirror", "value": value} for value in mirror_buttons.values()]
+    if actions != expected_actions:
+        raise RuntimeError(f"QEMU mirror taps: expected {expected_actions}, got {actions}")
 
     emitted: list[str] = []
     for fname, _payload, _expected_label in frames:
@@ -1405,6 +1418,26 @@ def stage_assembly_sources(root: Path, up_repo: Path, elden_repo: Path) -> None:
         )
 
 
+def stage_assembly_release(root: Path, up_repo: Path, elden_repo: Path, version: str, release_url: str) -> None:
+    """Rebuild the assembly allowlist and its identity even for a cached initramfs."""
+    revision = os.environ.get("PROJECT_REVISION") or subprocess.check_output(
+        ["git", "-C", elden_repo, "rev-parse", "--short=12", "HEAD"], text=True
+    ).strip()
+    base = root / "opt/erhai"
+    if (base / "src").exists():
+        shutil.rmtree(base / "src")
+    stage_assembly_sources(root, up_repo, elden_repo)
+    release = {
+        "board": "elden",
+        "product": "Lenovo Legion Y700 Gen 4 (TB322FC)",
+        "version": version,
+        "revision": revision,
+        "macos": "27.3 (26C62)",
+        "assets": release_url,
+    }
+    (base / "release.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
+
+
 def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dict) -> None:
     """Container-side stage: extract Ubuntu sysroot, cross-build arm64 tools/UI, smoke-test under qemu, pack."""
     deb_extract = runpy.run_path(str(up_repo / "tools/build-support/deb_extract.py"))["extract"]
@@ -1696,7 +1729,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
     # Always stage verified public AOSP testkey (SHA-1 2597c218...) for Route 1 locked-BL boot_{a,b} signing.
     # Defaults to <elden-repo>/keys/aosp_testkey_rsa4096.pem when --aosp-testkey is omitted.
     stage_public_aosp_testkey(root, elden_repo, options.get("aosp_testkey"))
-    stage_assembly_sources(root, up_repo, elden_repo)
+    stage_assembly_release(root, up_repo, elden_repo, options["version"], options["release_url"])
 
     # 9. Board config, release metadata, PREBUILT-SHA256SUMS, and TB322FC /init
     board_cfg = tomllib.loads((elden_repo / "boards/elden/board.toml").read_text())
@@ -1711,23 +1744,6 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         encoding="utf-8",
     )
     shutil.copyfile(work / "prebuilt.sha256", root / "opt/erhai/prebuilt.sha256")
-    (root / "opt/erhai/release.json").write_text(
-        json.dumps(
-            {
-                "board": "elden",
-                "product": "Lenovo Legion Y700 Gen 4 (TB322FC)",
-                "version": options["version"],
-                "revision": os.environ.get("PROJECT_REVISION") or subprocess.check_output(
-                    ["git", "-C", up_repo, "rev-parse", "--short=12", "HEAD"], text=True
-                ).strip(),
-                "macos": "27.3 (26C62)",
-                "assets": options["release_url"],
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
     init_p = root / "init"
     init_p.write_text(generate_elden_init_script(options["session_seconds"]), encoding="utf-8")
     os.chmod(init_p, 0o755)
@@ -1934,8 +1950,8 @@ def main() -> int:
     ap.add_argument("--elden-repo", type=Path, default=REPO_ROOT, help="legion-y700-gen4-macos repo path")
     ap.add_argument("--audit-image", type=Path, default=None, help="Unpack and audit a built elden-installer.img or elden-installer-gki-v4.img")
     ap.add_argument("--prebuilt-sums", type=Path, default=None, help="Expected PREBUILT-SHA256SUMS file for --audit-image")
-    ap.add_argument("--version", default="v1.1.3-elden")
-    ap.add_argument("--release-url", default=DEFAULT_RELEASE_URL)
+    ap.add_argument("--version", default=DEFAULT_VERSION)
+    ap.add_argument("--release-url")
     ap.add_argument("--session-seconds", type=int, default=1800)
     ap.add_argument("--aosp-testkey", type=Path, default=None, help="Public AOSP testkey_rsa4096.pem (verified against SHA-1 2597c218...; defaults to <elden-repo>/keys/aosp_testkey_rsa4096.pem)")
     ap.add_argument("--gki-v4-image", type=Path, default=None, help="Optional uncompressed ARM64 Image-gki-v4 (with embedded initramfs & DTB) to emit dist/elden-installer-gki-v4.img directly")
@@ -1960,7 +1976,7 @@ def main() -> int:
         args.elden_repo.resolve(),
         {
             "version": args.version,
-            "release_url": args.release_url,
+            "release_url": args.release_url or f"{RELEASE_BASE}/{args.version}",
             "session_seconds": args.session_seconds,
             "aosp_testkey": args.aosp_testkey,
             "gki_v4_image": args.gki_v4_image,

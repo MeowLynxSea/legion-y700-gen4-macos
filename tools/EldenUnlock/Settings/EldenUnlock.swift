@@ -185,7 +185,7 @@ private struct UnlockHome: View {
                             !hasMethod ? "请先设置数字密码或手势密码" : !available ? "未安装人脸识别组件" : "录入后，唤醒时看向前摄即可（支持数字或手势绑定）",
                             face ? "移除…" : "录入…", disabled: !face && (!hasMethod || !available))
                     } header: { Text("解锁方式") } footer: {
-                        Text("首次设置数字或手势密码时会自动启用触控锁屏。人脸支持与数字密码或手势密码任一绑定；更改密码时自动保持人脸有效，移除人脸仅需验证账户密码。")
+                        Text("管理员首次设置数字或手势密码时会尝试启用触控锁屏，启用后会关闭开机自动登录。人脸可绑定任一密码，更改密码后仍有效，移除人脸只需验证账户密码。")
                     }
                     LockScreenSettings(state: s, refresh: refresh) { message in result = message }
                     AuthorizationSettings(state:s,refresh:refresh)
@@ -213,13 +213,6 @@ private struct UnlockHome: View {
                                     }
                                 }
                                 .buttonStyle(.borderedProminent)
-                                if s.error == "daemon_not_running" {
-                                    Button("打开登录项与扩展") {
-                                        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
-                                            NSWorkspace.shared.open(url)
-                                        }
-                                    }
-                                }
                                 Button("刷新") { refresh() }
                             }
                             .padding(.top, 4)
@@ -434,13 +427,15 @@ private struct LockScreenSettings: View {
     private var canToggle: Bool { enabled ? isAdmin : canEnable }
 
     private var subtitle: String {
-        if enabled {
-            return "息屏锁屏与开机登录已由触控锁屏接管，并自动屏蔽系统辅助虚拟键盘。"
-        }
-        if !pluginInstalled { return "未安装登录窗口锁屏插件（EldenUnlockPlugin.bundle）。" }
+        if !pluginInstalled { return "缺少登录窗口插件，请到 EldenCenter「组件与自启」修复触控锁屏。" }
+        if state.authdbEnabled == nil { return "登录窗口状态待确认，请刷新。" }
+        if enabled { return "开机登录和锁屏解锁使用触控界面。" }
         if !isAdmin { return "仅管理员账户可启用或停用登录窗口插件。" }
-        if !hasMethod { return "请先在上方设置数字密码或手势密码。" }
-        return "当前仍为系统原生锁屏；打开此开关后将接管锁屏与登录窗口。"
+        if state.nativeLoginKeyboardEnabled == true {
+            return "原生登录窗口已开启辅助键盘，可用它输入账户密码。"
+        }
+        if !hasMethod { return "当前使用 macOS 原生锁屏。如需触控解锁，请先设置数字或手势密码。" }
+        return "当前使用 macOS 原生登录和锁屏界面。"
     }
 
     private func submit() {
@@ -453,7 +448,11 @@ private struct LockScreenSettings: View {
             busy = false
             if reply.ok {
                 confirm = false
-                onChanged(turningOff ? "已恢复系统原生登录窗口" : "已启用触控锁屏与登录窗口")
+                if let active = reply.authdbEnabled {
+                    onChanged(active ? "已启用触控锁屏与登录窗口" : "已恢复系统原生登录窗口")
+                } else {
+                    onChanged("登录窗口状态待确认，请刷新。")
+                }
             } else {
                 error = reply.message
             }
@@ -464,15 +463,15 @@ private struct LockScreenSettings: View {
         Section {
             Toggle(isOn: Binding(get: { enabled }, set: { _ in confirm = true })) {
                 Label("启用触控锁屏（登录窗口）", systemImage: "lock.ipad")
-                Text(subtitle)
-                    .foregroundStyle(!enabled && hasMethod && pluginInstalled ? Color.orange : Color.secondary)
+                Text(subtitle).foregroundStyle(.secondary)
             }
             .toggleStyle(.switch)
-            .disabled(!canToggle)
+            .disabled(!canToggle || state.authdbEnabled == nil)
+            LabeledContent("开机自动登录", value: state.autoLoginEnabled.map { $0 ? "已开启" : "已关闭" } ?? "待确认")
         } header: {
             Text("锁屏与登录窗口")
         } footer: {
-            Text("启用时会自动关闭免密自动登录并屏蔽登录界面的系统辅助小键盘；可随时关闭恢复原生登录窗口。")
+            Text("启用触控锁屏会关闭开机自动登录。恢复原生锁屏后，如需开机自动登录，请到「用户与群组」设置。唤醒后何时需要密码由「锁定屏幕」控制。")
         }
         .sheet(isPresented: $confirm, onDismiss: { password = ""; error = ""; refresh() }) {
             let turningOff = enabled
@@ -480,8 +479,8 @@ private struct LockScreenSettings: View {
                 Image(systemName: turningOff ? "lock.open.display" : "lock.ipad").font(.largeTitle)
                 Text(turningOff ? "恢复系统原生登录窗口" : "启用触控锁屏（登录窗口）").font(.title2.bold())
                 Text(turningOff
-                     ? "关闭后将恢复 macOS 原生登录与锁屏界面，已保存的数字、手势密码与管理员授权设置不受影响。"
-                     : "启用后，锁屏、息屏唤醒与开机登录将切换为液态玻璃触控界面（同时关闭免密自动登录并屏蔽系统虚拟小键盘）。原厂授权配置已安全备份，可随时一键恢复。")
+                     ? "关闭后恢复 macOS 原生登录与锁屏界面，保留数字密码、手势密码和管理员授权设置。如需开机自动登录，请另到「用户与群组」设置。"
+                     : "启用后，开机登录和锁屏解锁将使用触控界面，同时关闭开机自动登录并隐藏登录界面的系统辅助键盘。")
                     .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(.secondary)
                 if !session.unlocked {

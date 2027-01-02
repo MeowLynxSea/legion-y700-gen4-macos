@@ -1588,13 +1588,23 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             existing = TAB.plan_lun0_carve_from_device(h.lun0_img)["existing_partitions"]
             self.assertEqual(ENG.installed_layout(existing, h.esp_dir), ("android-linux-macos", None))
 
+    def test_installer_release_identity(self) -> None:
+        with mock.patch.object(sys, "argv", ["build", "--work", ".", "--up-repo", ".", "--version", "v2-test"]), \
+                mock.patch.object(BLD, "build_in_container") as build:
+            self.assertEqual(BLD.main(), 0)
+        self.assertEqual(build.call_args.args[-1]["release_url"], f"{BLD.RELEASE_BASE}/v2-test")
+        scripts = REPO_ROOT / "scripts/builder"
+        self.assertIn("bld.stage_assembly_release(root, up_repo, elden_repo, version, release_url)",
+                      (scripts / "elden-fast-relink-inner.sh").read_text())
+        self.assertIn('-e "PROJECT_REVISION=$PROJECT_REVISION"', (scripts / "elden-fast-relink-installer.sh").read_text())
+
     def test_planb_v52_release_closure_touch_ban_1tb_and_gki_v4_writer(self) -> None:
         # 1. 1TB SKU layout split allocates 256 GiB to macOS (remaining to Android userdata)
         self.assertGreaterEqual(ENG.userdata_gib_for_layout("android-macos", 1024), 700)
         self.assertEqual(ENG.userdata_gib_for_layout("macos", 1024), 1)
 
         # 2. DEFAULT_RELEASE_URL targets latest release & write_gki_v4_boot passes PREP inspector
-        self.assertIn("v1.1.3-elden", BLD.DEFAULT_RELEASE_URL)
+        self.assertIn("v1.1.4-elden", BLD.DEFAULT_RELEASE_URL)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fake_img = bytearray(8192)

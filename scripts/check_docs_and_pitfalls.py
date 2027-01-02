@@ -845,6 +845,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             "scripts/patch_invariants.py", "scripts/verify_release.py", "scripts/elden_identity.py",
             "scripts/elden_gpt_carve.py", "scripts/elden_powerkey_sleep.c",
             "tools/EldenLockSwitch.h", "tools/EldenLockBackdrop.swift", "tools/EldenPluginContract.swift",
+            "tools/EldenInternalDisplay.h", "tools/EldenStatus/EldenStatusBridge.h",
             "tools/SystemUpdate.swift", "tools/EldenIcon.swift", "tools/elden_codesign.sh",
             "tools/TinyASR/native.sh", "tools/EldenMetalNPU/runtime/npud.cpp",
             "tools/EldenKeyboard/build_elden_keyboard.sh", "tools/EldenKeyboard/Pinyin.txt",

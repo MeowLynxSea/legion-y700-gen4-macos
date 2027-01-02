@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from collections import deque
-import concurrent.futures
 from contextvars import ContextVar
 from dataclasses import replace
 import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 import urllib.request
@@ -23,7 +24,7 @@ from .state import WizardState
 OFFICIAL_SITE = "https://elden.0v0.live"
 OFFICIAL_INDEX = OFFICIAL_SITE + "/api/v1/downloads/manifest"
 GITHUB_REPO = "chenyuhao0628/legion-y700-gen4-macos"
-DEFAULT_RELEASE_TAG = "v1.1.3-elden"
+DEFAULT_RELEASE_TAG = "v1.1.4-elden"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 _OFFICIAL_RELEASE_RE = re.compile(
     rf"^https://github\.com/{re.escape(GITHUB_REPO)}/releases/"
@@ -204,18 +205,29 @@ def probe_mirrors(
             ms = int((time.monotonic() - t0) * 1000)
             return {"mode": mode, "url": url, "ok": False, "latency_ms": ms, "error": str(exc)[:90]}
 
+    # DNS resolution can outlast the socket timeout. Late probes must not hold
+    # the CLI open or change a result already returned to the wizard.
+    completed: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
+
+    def probe(mode: str, url: str, proxy: str) -> None:
+        completed.put(_one(mode, url, proxy))
+
+    pending = {mode: url for mode, url, _ in candidates}
+    deadline = time.monotonic() + timeout_s
+    for candidate in candidates:
+        threading.Thread(target=probe, args=candidate, daemon=True).start()
+
     results: list[dict[str, Any]] = []
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates))
-    try:
-        jobs = {ex.submit(_one, *item): item for item in candidates}
-        done, pending = concurrent.futures.wait(jobs, timeout=timeout_s)
-        results.extend(f.result() for f in done)
-        for f in pending:
-            mode, url, _ = jobs[f]
-            results.append({"mode": mode, "url": url, "ok": False,
-                            "latency_ms": int(timeout_s * 1000), "error": "测速超时"})
-    finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+    while pending:
+        try:
+            result = completed.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        del pending[result["mode"]]
+        results.append(result)
+    for mode, url in pending.items():
+        results.append({"mode": mode, "url": url, "ok": False,
+                        "latency_ms": int(timeout_s * 1000), "error": "测速超时"})
     results.sort(key=lambda r: (0 if r["ok"] else 1, r["latency_ms"]))
     return results
 
@@ -231,6 +243,12 @@ def prepare_auto_mirror(state: WizardState, tag: str, required: tuple[str, ...])
     results = probe_mirrors(tag=tag, required=required)
     best = next((r for r in results if r["ok"]), None)
     state._auto_mirror = best["mode"] if best else "direct"
+    # The official site only hosts Elden assets. Keep the fastest usable
+    # GitHub route for the upstream checkout when the site wins.
+    state._auto_github_mirror = next(
+        (r["mode"] for r in results if r["ok"] and r["mode"] in MIRROR_FALLBACK_ORDER),
+        MIRROR_FALLBACK_ORDER[0],
+    )
     if best:
         log(f"自动选用 {WIZARD_MIRROR_PRESETS[best['mode']]['label']}（{best['latency_ms']} ms）")
     else:
@@ -347,6 +365,8 @@ def candidate_mirror_modes(state: WizardState, raw_url: str = "") -> list[str]:
     official_eligible = bool(raw_url and _parse_official_release_asset(raw_url) is not None)
     if cur == "auto":
         preferred = getattr(state, "_auto_mirror", "direct")
+        if preferred == "official" and not official_eligible:
+            preferred = getattr(state, "_auto_github_mirror", MIRROR_FALLBACK_ORDER[0])
         pool = (*MIRROR_FALLBACK_ORDER, "official") if official_eligible else MIRROR_FALLBACK_ORDER
         return ([preferred] if preferred in pool else []) + [m for m in pool if m != preferred]
     out: list[str] = []

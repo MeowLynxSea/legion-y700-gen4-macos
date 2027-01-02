@@ -358,5 +358,5 @@ do {
     print("PASS ExperimentalSysctlController allowlist/absent-probe/EBUSY/exit-restore")
 }
 TEST
-swiftc "$tmp/main.swift" -o "$tmp/profiles"
+swiftc -import-objc-header EldenStatusBridge.h "$tmp/main.swift" -o "$tmp/profiles"
 "$tmp/profiles"

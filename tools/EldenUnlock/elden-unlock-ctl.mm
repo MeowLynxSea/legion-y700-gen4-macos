@@ -170,9 +170,11 @@ int main(int argc, char **argv) {
         std::string autoUser;
         if (getAutoLoginUser(autoUser)) fallbackUser = autoUser;
         bool hasBackup = (access((std::string(kBackupDir) + "/system.login.console.plist").c_str(), R_OK) == 0);
+        const auto login = consoleLogin();
 
         printf("{\n"
                "  \"authdbEnabled\": %s,\n"
+               "  \"nativeLoginKeyboardEnabled\": %s,\n"
                "  \"authdbBackupPresent\": %s,\n"
                "  \"autoLoginEnabled\": %s,\n"
                "  \"devAutoLoginBootArg\": %s,\n"
@@ -194,7 +196,8 @@ int main(int argc, char **argv) {
                "  \"displayRotationDeg\": %u,\n"
                "  \"displayScaleMilli\": %u\n"
                "}\n",
-               isAuthDbEnabled() ? "true" : "false",
+               authDbEnabledJson(login),
+               nativeLoginKeyboardEnabledJson(login),
                hasBackup ? "true" : "false",
                isAutoLoginEnabled() ? "true" : "false",
                isDevAutoLoginBootArgEnabled() ? "true" : "false",

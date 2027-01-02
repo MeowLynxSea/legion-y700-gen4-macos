@@ -1,3 +1,24 @@
+diff --git a/image/seed_settings.py b/image/seed_settings.py
+--- a/image/seed_settings.py
++++ b/image/seed_settings.py
+@@ -148,5 +148,5 @@
+     name = settings.get('user')
+     if not name:
+-        if any(settings.get(key) for key in ('auto_login', *DISPLAY_OPTIONS)):
++        if any(settings.get(key) for key in ('auto_login', 'accessibility_keyboard', *DISPLAY_OPTIONS)):
+             raise ValueError('desktop options require a user')
+         return
+@@ -206,4 +206,10 @@
+         yield 'private/etc/kcpassword', encoded, 0o600, 0, 0
+     access = {key: True for option, key in DISPLAY_OPTIONS.items() if settings.get(option)}
++    if settings.get('accessibility_keyboard'):
++        # Elden omits erhai-osk. Cover both LoginWindow and the first Aqua session before Center is installed.
++        keyboard = {'virtualKeyboardOnOff': True, 'AssistiveControlType': 2}
++        original = plistlib.loads(originals[LOGIN]) if LOGIN in originals else {}
++        login['accessibilitySettings'] = {**original.get('accessibilitySettings', {}), **keyboard}
++        access.update(keyboard, virtualKeyboardEnabledByAccessibility=True)
+     if access:
+         yield updated(home + '/Library/Preferences/com.apple.universalaccess.plist', access, uid=uid, gid=20)
 diff --git a/image/system_disk.py b/image/system_disk.py
 index e82f1040..8db0f25a 100644
 --- a/image/system_disk.py

@@ -676,7 +676,7 @@ struct TestEldenToolbox {
         input.unlockPluginInstalled = true
         input.unlockDaemonRunning = true
         input.unlockStatus = UnlockDaemonSnapshot(
-            ok: true, authdbEnabled: false, autoLoginEnabled: true,
+            ok: true, authdbEnabled: false, autoLoginEnabled: true, nativeLoginKeyboardEnabled: true,
             vaultPresent: true, vaultCorrupt: false, pinEnabled: true, patternEnabled: true,
             faceAvailable: true, faceEnrolled: false, faceReady: false, username: "demo"
         )
@@ -715,14 +715,19 @@ struct TestEldenToolbox {
         precondition(byId["status_automation"]?.target == .automation)
         precondition(byId["btm_login_items"]?.status == .missing)
         precondition(byId["btm_login_items"]?.target == .loginItems)
-        precondition(byId["unlock_authdb"]?.status == .needsSetup)
+        precondition(byId["unlock_authdb"]?.status == .optional)
+        precondition(byId["unlock_authdb"]?.impact.contains("屏幕键盘") == true)
+        precondition(byId["unlock_authdb"]?.required == false)
         precondition(byId["unlock_authdb"]?.target == .unlockApp)
         precondition(byId["unlock_face"]?.status == .optional)
+        precondition(snap.unlockStatus?.lockScreenText == "原生锁屏")
+        precondition(snap.unlockStatus?.autoLoginText == "已开启")
+        precondition(SettingsTarget.usersGroups.systemSettingsURLString == "x-apple.systempreferences:com.apple.Users-Groups-Settings.extension")
+        precondition(SettingsTarget.lockScreen.systemSettingsURLString == "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension")
 
-        // Missing required items must sort before needsSetup and optional
-        precondition(snap.actionRequiredPermissions.count == 5)
-        precondition(snap.actionRequiredPermissions.first?.status == .missing)
-        precondition(snap.actionRequiredPermissions.last?.status == .needsSetup)
+        precondition(snap.actionRequiredPermissions.count == 4)
+        precondition(snap.actionRequiredPermissions.allSatisfy { $0.status == .missing })
+        precondition(snap.unauthorizedOrOptionalPermissions.contains { $0.id == "unlock_authdb" })
 
         // 3. All-granted state yields zero actionRequiredPermissions
         var clean = PermissionEvaluationInput()
@@ -736,7 +741,7 @@ struct TestEldenToolbox {
         clean.unlockPluginInstalled = true
         clean.unlockDaemonRunning = true
         clean.unlockStatus = UnlockDaemonSnapshot(
-            ok: true, authdbEnabled: true, autoLoginEnabled: false,
+            ok: true, authdbEnabled: true, autoLoginEnabled: false, nativeLoginKeyboardEnabled: false,
             vaultPresent: true, vaultCorrupt: false, pinEnabled: true, patternEnabled: true,
             faceAvailable: true, faceEnrolled: true, faceReady: true, username: "demo"
         )
@@ -744,6 +749,33 @@ struct TestEldenToolbox {
         clean.sudoPamEnabled = true
         let cleanItems = PermissionEvaluator.evaluate(clean)
         precondition(cleanItems.allSatisfy { $0.status == .granted })
+        precondition(clean.unlockStatus?.lockScreenText == "已接管")
+        precondition(clean.unlockStatus?.autoLoginText == "已关闭")
+
+        var native = clean
+        native.unlockStatus = try JSONDecoder().decode(UnlockDaemonSnapshot.self, from: Data(#"{"ok":true,"authdbEnabled":false,"autoLoginEnabled":false}"#.utf8))
+        precondition(native.unlockStatus?.autoLoginText == "已关闭")
+        precondition(!PermissionEvaluator.evaluate(native).contains { $0.status.needsAttention })
+        native.unlockPluginInstalled = false
+        let missingPlugin = PermissionEvaluator.evaluate(native).first { $0.id == "unlock_authdb" }
+        precondition(missingPlugin?.status == .missing && missingPlugin?.target == .toolsPage)
+
+        var unavailable = clean
+        let pendingLogin = #"{"ok":true,"authdbEnabled":null,"nativeLoginKeyboardEnabled":null,"autoLoginEnabled":false}"#
+        unavailable.unlockStatus = try JSONDecoder().decode(UnlockDaemonSnapshot.self, from: Data(pendingLogin.utf8))
+        precondition(unavailable.unlockStatus?.lockScreenText == "待确认")
+        precondition(unavailable.unlockStatus?.autoLoginText == "已关闭")
+        let pendingPermission = PermissionEvaluator.evaluate(unavailable).first { $0.id == "unlock_authdb" }
+        precondition(pendingPermission?.status == .unknown)
+        precondition(pendingPermission?.impact.contains("无法确认登录窗口状态") == true)
+        for json in [#"{"ok":true}"#, #"{"ok":false,"authdbEnabled":false,"autoLoginEnabled":false}"#] {
+            unavailable.unlockStatus = try JSONDecoder().decode(UnlockDaemonSnapshot.self, from: Data(json.utf8))
+            precondition(unavailable.unlockStatus?.autoLoginText == "待确认")
+            precondition(unavailable.unlockStatus?.lockScreenText == "待确认")
+            precondition(PermissionEvaluator.evaluate(unavailable).contains { $0.id == "unlock_authdb" && $0.status.needsAttention })
+        }
+        unavailable.unlockStatus = try JSONDecoder().decode(UnlockDaemonSnapshot.self, from: Data(#"{"ok":true,"authdbEnabled":false,"vaultCorrupt":true}"#.utf8))
+        precondition(PermissionEvaluator.evaluate(unavailable).contains { $0.id == "unlock_authdb" && $0.status == .unknown })
 
         // 3b. Three-state daemon diagnostics (Pitfall #172: missing plist vs disabled vs BTM stalled)
         var missingPlistInput = clean
@@ -760,6 +792,7 @@ struct TestEldenToolbox {
         unloaded.unlockDaemonRunning = false
         unloaded.daemonRepairDetails = ["解锁服务未加载"]
         let unloadedMap = Dictionary(uniqueKeysWithValues: PermissionEvaluator.evaluate(unloaded).map { ($0.id, $0) })
+        precondition(unloadedMap["unlock_authdb"]?.status == .needsSetup)
         precondition(unloadedMap["unlock_authdb"]?.target == .toolsPage)
         precondition(unloadedMap["btm_login_items"]?.target == .toolsPage)
         precondition(unloadedMap["btm_login_items"]?.impact.contains("未加载") == true)

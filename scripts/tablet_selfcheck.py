@@ -244,6 +244,8 @@ def evaluate_unlock_hygiene(raw: str) -> tuple[str, str]:
         return "warn", "EldenUnlock vault corrupt!"
     if '"vaultPresent": true' in txt:
         auth_ok = '"authdbEnabled": true' in txt
+        if not auth_ok and '"authdbEnabled": false' not in txt:
+            return "warn", "EldenUnlock login provider unavailable"
         auto_off = '"autoLoginEnabled": false' in txt
         lock_off = bool(re.search(r"(?:^|\s)lock=0(?:\s|$)", txt))
         if auth_ok and auto_off and not lock_off:
@@ -334,6 +336,24 @@ def evaluate_refreshd_state(
     return "warn", ref_d.replace("\n", " | ")[:120]
 
 
+DISPLAY_POWER_CMD = r"""ioreg -rc NativeGopDisplay -d 1 | grep -E '^\+-o |"(NativeGopDisplayRole|sm8750-display-power(-messages)?|IOMFBUUID)"'"""
+
+
+def internal_display_properties(raw: str) -> dict[str, str]:
+    """Match eldenCopyInternalDisplay, including older single-panel drivers."""
+    legacy = []
+    for service in re.split(r"(?m)^\+-o .*", raw)[1:]:
+        props = dict(re.findall(r'"([^"]+)"\s*=\s*"?([^"\s]+)', service))
+        if "NativeGopDisplayRole" in props:
+            continue
+        marker = props.get("sm8750-display-power-messages")
+        if marker == "Yes":
+            return props
+        if marker is None:
+            legacy.append(props)
+    return legacy[0] if len(legacy) == 1 else {}
+
+
 def usb_shell_exec(dev: str, cmd: str, timeout: float = 20.0) -> str:
     if not os.path.exists(dev):
         raise FileNotFoundError(f"{dev} not present")
@@ -381,7 +401,7 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
     chunks = [
         ("UPTIME", "uptime"),
         ("RESET", "sysctl -n machdep.sm8750_last_reset 2>/dev/null || true"),
-        ("DISP_PWR", """ioreg -rk sm8750-display-power-messages -d 1 | grep -E '"(sm8750-display-power|IOMFBUUID)"'"""),
+        ("DISP_PWR", DISPLAY_POWER_CMD),
         ("PMSET", "pmset -g | grep -E 'displaysleep|^[[:space:]]+sleep'"),
         ("CAFF", "pgrep -x caffeinate >/dev/null && echo CAFF_UP || echo CAFF_DOWN"),
         ("PROCS", "for p in WindowServer Dock airportd sm8750-wifi-supplicant; do pgrep -x $p >/dev/null && echo PROC_UP:$p || echo PROC_DOWN:$p; done"),
@@ -432,11 +452,13 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
         else:
             rep.ok("Last reset black-box", rst[:120])
 
-    disp = section("DISP_PWR")
-    if "= Yes" in disp:
+    panel = internal_display_properties(section("DISP_PWR"))
+    panel_uuid = panel.get("IOMFBUUID", "")
+    power = panel.get("sm8750-display-power", "unavailable")
+    if power == "Yes":
         rep.ok("Display power", "sm8750-display-power = Yes")
     else:
-        rep.fail("Display power", disp or "not awake")
+        rep.fail("Display power", f"sm8750-display-power = {power}")
 
     pm = section("PMSET")
     caff = section("CAFF")
@@ -469,14 +491,12 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
             rep.warn("Sensors pack & auto-rotate (Sm8750Sensors)", sens.replace("\n", " | ")[:140])
     tbb = section("TOUCH_BB")
     m_disp = re.search(r"rotation (\d+) degrees", rot)
-    m_gop_uuid = re.search(r'"IOMFBUUID"\s*=\s*"([^"]+)"', disp)
     m_tch_uuid = re.search(r'"ErhaiTouchNativeDisplayUUID"\s*=\s*"([^"]+)"', tbb)
-    if '"ErhaiTouchNativeDisplayIntegrated" = Yes' in tbb and m_gop_uuid and m_tch_uuid and m_gop_uuid.group(1) == m_tch_uuid.group(1):
+    if '"ErhaiTouchNativeDisplayIntegrated" = Yes' in tbb and m_tch_uuid and panel_uuid == m_tch_uuid.group(1):
         deg_str = f"{m_disp.group(1)}°" if m_disp else "unknown°"
         rep.ok("BackBoard direct-touch UUID binding", f"display {deg_str}, UUID {m_tch_uuid.group(1)} matched (BackBoard owns finger rotation)")
     else:
-        panel = m_gop_uuid.group(1) if m_gop_uuid else "missing"
-        rep.fail("BackBoard direct-touch UUID binding", f"panel={panel}, " + tbb.replace("\n", " | ")[:180])
+        rep.fail("BackBoard direct-touch UUID binding", f"panel={panel_uuid or 'missing'}, " + tbb.replace("\n", " | ")[:180])
 
     lock_val = section("LOCK").strip()
     if lock_val == "1":
@@ -667,8 +687,6 @@ def run_live_checks(rep: Report, dev: str, ping_target: str) -> None:
 
     ref_d = section("REFRESHD")
     if ref_d:
-        m_panel_uuid = re.search(r'"IOMFBUUID"\s*=\s*"([^"]+)"', section("TOUCH_BB"))
-        panel_uuid = m_panel_uuid.group(1) if m_panel_uuid else "4E474F50-4449-5350-0000-000000008750"
         ref_state, ref_detail = evaluate_refreshd_state(
             ref_d + "\n" + section("REFRESHD_WS"),
             ref_d,
@@ -739,16 +757,16 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.keep_awake:
-        print(usb_shell_exec(
-            args.dbg3,
+        for cmd in (
             "pmset -a displaysleep 0 sleep 0; "
-            "sudo -u erhai defaults -currentHost write com.apple.screensaver idleTime -int 0; "
-            "sudo -u erhai defaults write com.apple.screensaver askForPassword -int 0; "
+            "sudo -u erhai defaults -currentHost write com.apple.screensaver idleTime -int 0",
+            "sudo -u erhai defaults write com.apple.screensaver askForPassword -int 0",
             "killall caffeinate 2>/dev/null; "
-            "(/usr/bin/caffeinate -dimsu -t 86400 </dev/null >/dev/null 2>&1 &); sleep 1; "
-            "ioreg -rc NativeGopDisplay -d 1 | grep -i sm8750-display-power",
-            timeout=12.0,
-        ))
+            "(/usr/bin/caffeinate -dimsu -t 86400 </dev/null >/dev/null 2>&1 &); sleep 1",
+        ):
+            print(usb_shell_exec(args.dbg3, cmd, timeout=12.0))
+        panel = internal_display_properties(usb_shell_exec(args.dbg3, DISPLAY_POWER_CMD, timeout=12.0))
+        print('"sm8750-display-power" =', panel.get("sm8750-display-power", "unavailable"))
         return 0
     if args.rotate is not None:
         print(usb_shell_exec(

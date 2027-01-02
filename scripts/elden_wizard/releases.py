@@ -15,7 +15,7 @@ from .console import c_cyan, c_green, c_yellow, run_cmd
 from .network import (
     DEFAULT_RELEASE_TAG, GITHUB_API_LATEST, GITHUB_REPO, MIRROR_LOG, OFFICIAL_INDEX, _build_url_opener,
     _download_github_with_fallback, _release_download_url, _sha256_file,
-    mirror_status_label, prepare_auto_mirror, rewrite_github_url,
+    download_verified, mirror_status_label, prepare_auto_mirror, rewrite_github_url,
 )
 from .state import SCRIPTS_DIR, WizardState
 
@@ -103,8 +103,11 @@ def _latest_tag(release: dict[str, Any]) -> str:
 
 def _prebuilt_sources(state: WizardState, tag: str | None) -> tuple[str, dict[str, str]]:
     resolved = tag or "latest"
+    # Keep the GitHub record in memory for the Linux step of this assembly.
+    state._prebuilt_release = {}
     if resolved == "latest" and state.mirror_mode == "auto":
-        resolved = _latest_tag(_github_latest(state))
+        state._prebuilt_release = _github_latest(state)
+        resolved = _latest_tag(state._prebuilt_release)
     elif tag is None and state.mirror_mode in ("direct", "proxy"):
         release = _github_latest(state)
         if release:
@@ -155,6 +158,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
             raise FileNotFoundError(f"本地预编译包 {target_dir} 缺少：{', '.join(missing)}")
         print(c_green(f"  使用本地预编译包目录：{target_dir}"))
         _verify_install_cache(state, target_dir, tag, expected_sums_sha256, dry_run=dry_run)
+        state._prebuilt_release = {}
         return target_dir
     if state.mirror_mode == "offline":
         raise RuntimeError("当前处于纯离线模式，请先在 [6] 网络与镜像源设置中指定本地预编译包目录或切换在线源。")
@@ -169,6 +173,10 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
         return mock_dir
 
     rel_tag, raw_urls = _prebuilt_sources(state, tag)
+    github_sums = _asset_digest(state._prebuilt_release, "PREBUILT-SHA256SUMS")
+    if expected_sums_sha256 and github_sums and expected_sums_sha256 != github_sums:
+        raise RuntimeError("发布包在检查后发生变化，请重新检查系统更新。")
+    expected_sums_sha256 = expected_sums_sha256 or github_sums
     dest_dir = Path(state.work_dir) / "prebuilt" / rel_tag
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -287,6 +295,7 @@ def ensure_prebuilt_boot_archive(
         raw_urls["PREBUILT-SHA256SUMS"],
         dest_dir / "PREBUILT-SHA256SUMS",
         state=state,
+        expected_sha256=_asset_digest(state._prebuilt_release, "PREBUILT-SHA256SUMS"),
         validator=lambda p: bool(_parse_prebuilt_sha256sums(p)),
     )
     expected = _parse_prebuilt_sha256sums(sums_path)
@@ -308,8 +317,13 @@ def ensure_prebuilt_boot_archive(
 def ensure_linux_prebuilt_archive(state: WizardState, *, dry_run: bool = False) -> Path:
     """Download & SHA-256 verify zero-proprietary-firmware elden-linux-rootfs-fwfree.tar.zst."""
     tag = state.prebuilt_tag or "latest"
-    if not dry_run and tag == "latest" and state.mirror_mode == "auto":
-        tag = _latest_tag(_github_latest(state))
+    release = {}
+    if not dry_run and state.mirror_mode == "auto":
+        if tag == "latest":
+            release = _github_latest(state)
+            tag = _latest_tag(release)
+        elif getattr(state, "_prebuilt_release", {}).get("tag_name") == tag:
+            release = state._prebuilt_release
     dest_dir = Path(state.linux_prebuilt_dir) if state.linux_prebuilt_dir else (Path(state.work_dir) / "linux-prebuilt" / (tag if tag != "latest" else DEFAULT_RELEASE_TAG))
     arc_dst = dest_dir / "elden-linux-rootfs-fwfree.tar.zst"
     if dry_run:
@@ -346,6 +360,7 @@ def ensure_linux_prebuilt_archive(state: WizardState, *, dry_run: bool = False) 
         base_url,
         dest_dir,
         wizard_state=state,
+        expected_sums_sha256=_asset_digest(release, LINUX_PREBUILT_REQUIRED_FILES[0]),
         progress_cb=_prog,
     )
     print()
@@ -401,13 +416,17 @@ def ensure_on_device_installer_image(state: WizardState, *, dry_run: bool = Fals
     def valid_checksum(path: Path) -> bool:
         fields = path.read_text(encoding="utf-8").split()
         return bool(fields and re.fullmatch(r"[a-fA-F0-9]{64}", fields[0])
+                    and (len(fields) == 1 or fields[1].lstrip("*") == INSTALLER_IMG_NAME)
                     and (image_digest is None or fields[0].lower() == image_digest))
 
     prepare_auto_mirror(state, tag, (INSTALLER_SHA_NAME, INSTALLER_IMG_NAME))
     raw_sha_url = _release_download_url(tag, INSTALLER_SHA_NAME)
     raw_img_url = _release_download_url(tag, INSTALLER_IMG_NAME)
+    # Older releases lack API digests. Pin the checksum from GitHub itself
+    # before allowing a mirror to supply a same-tag replacement image.
+    download_sha = download_verified if release and not (image_digest or sums_digest) else _download_github_with_fallback
     with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".installer-") as tmp:
-        staged_sha = _download_github_with_fallback(
+        staged_sha = download_sha(
             raw_sha_url,
             Path(tmp) / INSTALLER_SHA_NAME,
             state=state,

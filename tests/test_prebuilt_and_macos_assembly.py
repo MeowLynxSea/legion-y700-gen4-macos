@@ -348,14 +348,14 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
-            for module, name, marker, _ in PREBUILT.DRIVER_MARKERS:
+            for module, name, marker, _ in PREBUILT.DRIVER_MARKERS + PREBUILT.DRIVER_MARKERS_V11:
                 with (out / "native-kexts" / module / name).open("ab") as obj:
                     obj.write(marker + b"\0")
             dist = root / "dist"
             args = dict(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile)
             built = out / "UniXNU.efi"
             cached = out / "elden-release/UniXNU.efi"
-            current = built.read_bytes()
+            current = built.read_bytes() + b"Menu prefs loaded\n\0Menu prefs verified\n\0"
             cached.write_bytes(current.replace(b"remember_last\0", b"old_menu\0"))
             built.write_bytes(current.replace(b"Menu last-os write failed", b"old writer"))
 
@@ -378,6 +378,61 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             PREBUILT.hydrate_prebuilt(dist, root / "new", self.cfg)
             self.assertEqual((root / "new" / built.name).read_bytes(), current)
             self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True), [])
+
+    def test_v11_release_checks_menu_mirror_and_pen(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            dist = root / "dist"
+            args = dict(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile)
+            for module, name, marker, _ in PREBUILT.DRIVER_MARKERS:
+                with (out / "native-kexts" / module / name).open("ab") as obj:
+                    obj.write(marker + b"\0")
+            built = out / "UniXNU.efi"
+            cached = out / "elden-release/UniXNU.efi"
+            old_menu = built.read_bytes()
+            cached.write_bytes(old_menu)  # Knows remember_last, but cannot save settings on a read-only ESP.
+            for version in ("0.17.0", "1.0.0"):
+                with self.subTest(version=version):
+                    (repo / "VERSION").write_text(version + "\n")
+                    PREBUILT.pack_prebuilt(**args)
+                    self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True), [])
+
+            (repo / "VERSION").write_text("1.1.1\n")
+            PREBUILT.pack_prebuilt(**args, reuse_verified_base=True)
+            self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, for_install=True), [])
+            PREBUILT.hydrate_prebuilt(dist, root / "legacy", self.cfg)
+            self.assertEqual((root / "legacy/UniXNU.efi").read_bytes(), old_menu)
+            issues = PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True)
+            self.assertEqual(len(issues), 4, issues)
+            for feature in ("menu preferences", "scanout rect", "displayUUID", "pen startup retry"):
+                self.assertIn(feature, " ".join(issues))
+
+            before = {p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()}
+            with self.assertRaisesRegex(ValueError, "NativeGopDisplay.o: missing"):
+                PREBUILT.pack_prebuilt(**args)
+            with (out / "native-kexts/NativeGopDisplay/NativeGopDisplay.o").open("ab") as obj:
+                obj.write(b"scanout rect\0")
+            with self.assertRaisesRegex(ValueError, "Nt36536.o: missing"):
+                PREBUILT.pack_prebuilt(**args)
+            with (out / "native-kexts/ErhaiTouch/Nt36536.o").open("ab") as obj:
+                obj.write(b"EldenPen: event service displayUUID\0")
+            with self.assertRaisesRegex(ValueError, "pen startup retry"):
+                PREBUILT.pack_prebuilt(**args)
+            with (out / "native-kexts/ErhaiTouch/Nt36536.o").open("ab") as obj:
+                obj.write(b"EldenPen: HID startup retry failed\0")
+            for marker in (b"Menu prefs loaded\n\0", b"Menu prefs verified\n\0"):
+                with self.subTest(only=marker):
+                    built.write_bytes(old_menu + marker)
+                    with self.assertRaisesRegex(ValueError, "menu preferences"):
+                        PREBUILT.pack_prebuilt(**args)
+            self.assertEqual({p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()}, before)
+
+            built.write_bytes(old_menu + b"Menu prefs loaded\n\0Menu prefs verified\n\0")
+            PREBUILT.pack_prebuilt(**args)
+            self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True), [])
+            PREBUILT.hydrate_prebuilt(dist, root / "new", self.cfg)
+            self.assertEqual((root / "new/UniXNU.efi").read_bytes(), built.read_bytes())
 
     @unittest.skipUnless(shutil.which("clang"), "clang required for EFI header checks")
     def test_last_os_helpers_compile_unused_in_loader(self) -> None:

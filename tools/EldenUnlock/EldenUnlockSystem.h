@@ -387,20 +387,41 @@ inline bool runTask(NSString *launchPath, NSArray<NSString *> *args, NSData *std
     }
 }
 
-inline bool isAuthDbEnabled() {
+enum class ConsoleLogin { unknown, native, touch };
+
+// Other mechanisms can vary by OS and installed components. Only an
+// unambiguous owner of the login UI can change its keyboard.
+inline ConsoleLogin consoleLoginForMechanisms(NSArray *mechanisms) {
+    if (![mechanisms isKindOfClass:NSArray.class]) return ConsoleLogin::unknown;
+    bool native = [mechanisms containsObject:@"loginwindow:login"];
+    bool touch = [mechanisms containsObject:@(kPluginMechanism)];
+    if (native == touch) return ConsoleLogin::unknown;
+    return touch ? ConsoleLogin::touch : ConsoleLogin::native;
+}
+
+inline ConsoleLogin consoleLogin() {
     @autoreleasepool {
         std::string xml;
         if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"read", @"system.login.console"], nil, &xml) || xml.empty()) {
-            return false;
+            return ConsoleLogin::unknown;
         }
         NSData *data = [NSData dataWithBytes:xml.data() length:xml.size()];
         NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
-        if (![plist isKindOfClass:[NSDictionary class]]) return false;
-        NSArray *mechs = plist[@"mechanisms"];
-        if (![mechs isKindOfClass:[NSArray class]]) return false;
-        return [mechs containsObject:@(kPluginMechanism)];
+        if (![plist isKindOfClass:NSDictionary.class]) return ConsoleLogin::unknown;
+        return consoleLoginForMechanisms(plist[@"mechanisms"]);
     }
 }
+
+inline bool isAuthDbEnabled() {
+    return consoleLogin() == ConsoleLogin::touch;
+}
+
+// Also held by restore_authdb.sh, so a delayed SHOWN callback cannot undo
+// a restore submitted by another process.
+struct LoginSettingsLock {
+    int fd = open("/var/run/org.elden.unlock.login.lock", O_RDWR | O_CREAT | O_EXLOCK | O_CLOEXEC, 0600);
+    ~LoginSettingsLock() { if (fd >= 0) close(fd); }
+};
 
 inline bool ensureAuthDbBackup(std::string &errMsg) {
     if (!ensureBaseDir() || !ensureDir(kBackupDir, 0700)) {
@@ -541,49 +562,88 @@ inline void terminateRootAssistiveControl() {
     }
 }
 
-inline void suppressLoginWindowAssistiveKeyboard() {
-    // All callers, including delayed callbacks, must confirm the active login mechanism first.
-    if (!isAuthDbEnabled()) return;
-    // Kill first (SIGKILL) so Assistive Control cannot write virtualKeyboardOnOff=1 back on exit.
-    terminateRootAssistiveControl();
+inline NSDictionary *loginWindowAccessibility() {
+    CFStringRef domain = CFSTR("com.apple.loginwindow");
+    if (!CFPreferencesSynchronize(domain, kCFPreferencesAnyUser, kCFPreferencesAnyHost)) return nil;
+    id settings = CFBridgingRelease(CFPreferencesCopyValue(CFSTR("accessibilitySettings"), domain,
+                                                           kCFPreferencesAnyUser, kCFPreferencesAnyHost));
+    if (!settings) return @{};
+    return [settings isKindOfClass:NSDictionary.class] ? settings : nil;
+}
 
+inline bool keyboardControlAvailable(id type) {
+    // Assistive Control also hosts Switch Control. Leave other modes alone.
+    return !type || [type isEqual:@0] || [type isEqual:@2];
+}
+
+inline bool nativeLoginKeyboardEnabled(ConsoleLogin login) {
+    if (login != ConsoleLogin::native) return false;
     @autoreleasepool {
-        // Clear both global loginwindow accessibilitySettings and root cfprefsd domain
-        // (including AssistiveControlType=2) so cold-boot universalaccessd never launches it.
-        CFStringRef lwDomain = CFSTR("com.apple.loginwindow");
-        CFPreferencesSetValue(CFSTR("accessibilitySettings"), nullptr,
-                              lwDomain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
-        CFPreferencesSynchronize(lwDomain, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
-
-        CFStringRef uaDomain = CFSTR("com.apple.universalaccess");
-        CFPreferencesSetValue(CFSTR("virtualKeyboardOnOff"), kCFBooleanFalse,
-                              uaDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        CFPreferencesSetValue(CFSTR("virtualKeyboardEnabledByAccessibility"), kCFBooleanFalse,
-                              uaDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        CFPreferencesSetValue(CFSTR("AssistiveControlType"), nullptr,
-                              uaDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        CFPreferencesSynchronize(uaDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-
-        (void)runTask(@"/usr/bin/defaults",
-                      @[@"delete", @"/Library/Preferences/com.apple.loginwindow", @"accessibilitySettings"],
-                      nil, nil);
-        (void)runTask(@"/usr/bin/defaults",
-                      @[@"write", @"com.apple.universalaccess", @"virtualKeyboardOnOff", @"-bool", @"false"],
-                      nil, nil);
-        (void)runTask(@"/usr/bin/defaults",
-                      @[@"write", @"com.apple.universalaccess",
-                        @"virtualKeyboardEnabledByAccessibility", @"-bool", @"false"],
-                      nil, nil);
-        (void)runTask(@"/usr/bin/defaults",
-                      @[@"delete", @"com.apple.universalaccess", @"AssistiveControlType"],
-                      nil, nil);
+        NSDictionary *settings = loginWindowAccessibility();
+        return [settings[@"virtualKeyboardOnOff"] isEqual:@YES] && [settings[@"AssistiveControlType"] isEqual:@2];
     }
+}
 
-    terminateRootAssistiveControl();
+// A failed or ambiguous AuthorizationDB read is distinct from native login.
+inline const char *authDbEnabledJson(ConsoleLogin login) {
+    if (login == ConsoleLogin::unknown) return "null";
+    return login == ConsoleLogin::touch ? "true" : "false";
+}
+
+inline const char *nativeLoginKeyboardEnabledJson(ConsoleLogin login) {
+    if (login == ConsoleLogin::unknown) return "null";
+    return nativeLoginKeyboardEnabled(login) ? "true" : "false";
+}
+
+inline bool setLoginWindowKeyboard(bool enabled) {
+    if (getuid() != 0 || geteuid() != 0) return false;
+    @autoreleasepool {
+        NSMutableDictionary *settings = [loginWindowAccessibility() mutableCopy];
+        CFStringRef ua = CFSTR("com.apple.universalaccess");
+        if (!settings || !CFPreferencesSynchronize(ua, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)) return false;
+        id rootType = CFBridgingRelease(CFPreferencesCopyValue(CFSTR("AssistiveControlType"), ua,
+                                                               kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+        if (!keyboardControlAvailable(settings[@"AssistiveControlType"]) || !keyboardControlAvailable(rootType))
+            return true;
+
+        if (!enabled) terminateRootAssistiveControl();
+        NSNumber *type = enabled ? @2 : nil;
+        settings[@"virtualKeyboardOnOff"] = @(enabled);
+        settings[@"AssistiveControlType"] = type;
+        CFStringRef login = CFSTR("com.apple.loginwindow");
+        CFPreferencesSetValue(CFSTR("accessibilitySettings"), (__bridge CFDictionaryRef)settings,
+                              login, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+        bool saved = CFPreferencesSynchronize(login, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+
+        CFBooleanRef on = enabled ? kCFBooleanTrue : kCFBooleanFalse;
+        CFPreferencesSetValue(CFSTR("virtualKeyboardOnOff"), on, ua, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("virtualKeyboardEnabledByAccessibility"), on, ua, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("AssistiveControlType"), (__bridge CFNumberRef)type, ua, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        bool rootSaved = CFPreferencesSynchronize(ua, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        if (!enabled) terminateRootAssistiveControl();
+        return saved && rootSaved;
+    }
+}
+
+inline bool prepareNativeLoginKeyboard() {
+    LoginSettingsLock lock;
+    if (lock.fd < 0) return false;
+    if (consoleLogin() != ConsoleLogin::native) return true;
+    return setLoginWindowKeyboard(true);
+}
+
+inline void suppressLoginWindowAssistiveKeyboard() {
+    LoginSettingsLock lock;
+    if (lock.fd >= 0 && isAuthDbEnabled()) (void)setLoginWindowKeyboard(false);
 }
 
 inline bool enableAuthDb(std::string &errMsg) {
     @autoreleasepool {
+        LoginSettingsLock lock;
+        if (lock.fd < 0 || consoleLogin() == ConsoleLogin::unknown) {
+            errMsg = "Cannot confirm current login provider";
+            return false;
+        }
         if (access(kPluginBundle, R_OK) != 0) {
             errMsg = "EldenUnlockPlugin.bundle is not installed in /Library/Security/SecurityAgentPlugins/";
             return false;
@@ -653,6 +713,11 @@ inline bool disableAuthDb(bool reenableAutoLogin,
                           std::string &errMsg,
                           const std::string &autoLoginUser = elden_unlock::kDefaultUser) {
     @autoreleasepool {
+        LoginSettingsLock lock;
+        if (lock.fd < 0) {
+            errMsg = "Cannot lock login settings";
+            return false;
+        }
         NSString *bakConsole = [NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir];
         NSString *bakSS = [NSString stringWithFormat:@"%s/system.login.screensaver.plist", kBackupDir];
         NSData *cData = [NSData dataWithContentsOfFile:bakConsole];
@@ -665,16 +730,21 @@ inline bool disableAuthDb(bool reenableAutoLogin,
             errMsg = "Failed to restore system.login.console";
             return false;
         }
+        const auto login = consoleLogin();
+        const bool keyboardReady = login == ConsoleLogin::native && setLoginWindowKeyboard(true);
+        (void)notify_post(kNotifyAuthDbChanged);
         if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"write", @"system.login.screensaver"], sData, nil)) {
             errMsg = "Failed to restore system.login.screensaver";
+            return false;
+        }
+        if (!keyboardReady) {
+            errMsg = "Failed to confirm native login and prepare the keyboard";
             return false;
         }
         if (reenableAutoLogin) {
             setAutoLogin(true, autoLoginUser);
         }
-        const bool disabled = !isAuthDbEnabled();
-        if (disabled) (void)notify_post(kNotifyAuthDbChanged);
-        return disabled;
+        return true;
     }
 }
 

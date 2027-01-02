@@ -9,6 +9,21 @@ trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/main.swift" <<'TESTS'
 import Foundation
 
+// A native lock can move to a keyboard-equipped LoginWindow only after
+// an explicit lock or an actual screen lock that survived the wake transition.
+do {
+    let native = EldenLoginMode(status: ["ok": true, "authdbEnabled": false, "nativeLoginKeyboardEnabled": true])!
+    assert(native.needsLoginWindow(explicitLock: true, screenLocked: false))
+    assert(native.needsLoginWindow(explicitLock: false, screenLocked: true))
+    assert(!native.needsLoginWindow(explicitLock: false, screenLocked: false))
+    let legacy = EldenLoginMode(status: ["ok": true, "authdbEnabled": false])!
+    assert(!legacy.needsLoginWindow(explicitLock: false, screenLocked: true))
+    let touch = EldenLoginMode(status: ["ok": true, "authdbEnabled": true])!
+    assert(touch.needsLoginWindow(explicitLock: false, screenLocked: false))
+    assert(EldenLoginMode(status: ["ok": false, "authdbEnabled": false]) == nil)
+    assert(EldenLoginMode(status: ["ok": true, "authdbEnabled": NSNull()]) == nil)
+}
+
 // 1. Idle display sleep -> normal wake triggers lockscreen takeover.
 do {
     var st = EldenLockWakeState()
@@ -261,6 +276,92 @@ func testCrossProcessSwitchGate() throws {
 try testCrossProcessSwitchGate()
 
 print("PASS: lock wake, slow handoff, bounded recovery and cross-process exclusion")
+TESTS
+
+# Run the actual shortcut handler without requesting a login switch or opening a modal on the host.
+cat >> "$tmp/main.swift" <<'TESTS'
+private final class EldenLockManager {
+    static let shared = EldenLockManager()
+    var accepted = false
+    func lockScreenNow() -> Bool { accepted }
+}
+private enum NSApp { static func activate() {} }
+private final class NSAlert {
+    enum Style { case warning }
+    var alertStyle: Style = .warning
+    var messageText = "", informativeText = ""
+    static var shown = [String]()
+    func runModal() { Self.shown.append(messageText) }
+}
+private final class LockShortcut: NSObject {
+    var dismiss: (() -> Void)?
+    func testLockShortcut() {
+        var closed = false
+        dismiss = { closed = true }
+        lockScreenNow()
+        assert(!closed && NSAlert.shown == ["未能发起锁屏"])
+        EldenLockManager.shared.accepted = true
+        lockScreenNow()
+        assert(closed && NSAlert.shown.count == 1)
+    }
+TESTS
+sed -n '/^    @objc private func lockScreenNow() {$/,/^    }$/p' EldenStatus.swift >> "$tmp/main.swift"
+cat >> "$tmp/main.swift" <<'TESTS'
+}
+LockShortcut().testLockShortcut()
+print("PASS: lock shortcut warns on rejection and closes only on success")
+TESTS
+
+# Drive the real probe completion and wake checks synchronously.
+cat >> "$tmp/main.swift" <<'TESTS'
+private final class WakeProbe {
+    var loginMode: EldenLoginMode? = .touch
+    let loginProbe = 2
+    var state = EldenLockWakeState()
+    var wakeCheckWorks = [Int]()
+    var switches = 0
+    static var answer: EldenLoginMode?
+    static func queryLoginMode() -> EldenLoginMode? { answer }
+    static func isMainDisplayAsleep() -> Bool { false }
+    static func isSessionOnConsole() -> Bool { true }
+    static func isSessionScreenLocked() -> Bool { false }
+    func switchToLockScreen() -> Bool {
+        guard resolveLoginMode() == .touch else { return false }
+        switches += 1
+        return state.beginSwitchAttempt(onConsole: true)
+    }
+    func complete(_ mode: EldenLoginMode?, probe: Int = 2) {
+TESTS
+sed -n '/guard probe == self.loginProbe/,/self.loginMode = mode$/p' EldenStatus.swift >> "$tmp/main.swift"
+echo '    }' >> "$tmp/main.swift"
+sed -n '/^    private func resolveLoginMode()/,/^    }$/p; /^    private func checkWakeLock(at /,/^    }$/p' EldenStatus.swift >> "$tmp/main.swift"
+cat >> "$tmp/main.swift" <<'TESTS'
+    func wake() {
+        state.onDisplaySleepBegan(onConsole: true)
+        complete(nil)
+        complete(.native, probe: 1)
+        assert(state.onDisplayWakeCompleted(onConsole: true, screenLocked: false))
+        checkWakeLock(at: .primary)
+        if loginMode == .touch {
+            assert(switches == 1)
+        } else {
+            assert(switches == 0 && state.pendingLockAfterSleep)
+        }
+        Self.answer = .touch
+        checkWakeLock(at: .rescue)
+    }
+}
+do {
+    let cached = WakeProbe()
+    cached.wake()
+    assert(cached.switches == 1)
+    let invalidated = WakeProbe()
+    invalidated.loginMode = nil // authentication settings changed
+    WakeProbe.answer = nil
+    invalidated.wake()
+    assert(invalidated.switches == 1)
+}
+print("PASS: wake retains a confirmed login mode and retries after a missing first probe")
 TESTS
 
 # Keep synthetic pending records out of the running desktop's gate & shared handoff file.

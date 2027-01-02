@@ -1,9 +1,80 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "EldenDisplayState.h"
 #include "EldenFaceStartup.h"
+#include <IOKit/IOKitLib.h>
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
+#include <set>
+
+// Run the production selector against an ordered registry, including ownership.
+static NSArray<NSDictionary *> *displays;
+static std::set<io_object_t> owned;
+static unsigned cursor;
+static constexpr io_iterator_t displayIterator = 100;
+
+static kern_return_t matchDisplays(const char *name, io_iterator_t *iterator) {
+    assert(!strcmp(name, "NativeGopDisplay"));
+    if (!displays) return KERN_FAILURE;
+    cursor = 0;
+    *iterator = displayIterator;
+    owned.insert(*iterator);
+    return KERN_SUCCESS;
+}
+
+static io_service_t nextDisplay(io_iterator_t iterator) {
+    assert(owned.count(iterator) && iterator == displayIterator);
+    if (cursor == displays.count) return IO_OBJECT_NULL;
+    owned.insert(++cursor);
+    return cursor;
+}
+
+static CFTypeRef property(io_service_t service, CFStringRef key) {
+    assert(owned.count(service));
+    return CFBridgingRetain(displays[service - 1][(__bridge NSString *)key]);
+}
+
+#define IOServiceMatching(name) (name)
+#define IOServiceGetMatchingServices(port, name, iterator) matchDisplays(name, iterator)
+#define IOIteratorNext(iterator) nextDisplay(iterator)
+#define IORegistryEntryCreateCFProperty(service, key, allocator, options) property(service, key)
+#define IOObjectRelease(service) assert(owned.erase(service) == 1)
+#include "../../EldenInternalDisplay.h"
+#undef IOObjectRelease
+#undef IORegistryEntryCreateCFProperty
+#undef IOIteratorNext
+#undef IOServiceGetMatchingServices
+#undef IOServiceMatching
+
+static void testPanelSelection() {
+    NSString *capability = @"sm8750-display-power-messages";
+    NSString *power = @"sm8750-display-power";
+    NSDictionary *dp = @{@"NativeGopDisplayRole": @"external", @"external": @YES};
+    NSDictionary *on = @{capability: @YES, @"external": @YES, power: @YES};
+    NSDictionary *off = @{capability: @YES, power: @NO};
+    NSDictionary *legacy = @{power: @YES};
+    auto check = [&](NSArray *registry, io_service_t expected, bool ready) {
+        displays = registry;
+        auto selected = eldenCopyInternalDisplay();
+        assert(selected == expected);
+        id value = selected ? displays[selected - 1][power] : nil;
+        assert(elden_unlock::displayReady(value, @{@"sm8750-policy-power-sleep-pending": @0}) == ready);
+        if (selected) assert(owned.erase(selected) == 1);
+        assert(owned.empty());
+    };
+    check(@[dp, on], 2, true);
+    check(@[on, dp], 1, true);
+    check(@[legacy, dp, off], 3, false);
+    check(@[dp, @{capability: @YES}], 2, false);
+    check(@[dp, legacy], 2, true);
+    check(@[dp], 0, false);
+    check(@[@{@"NativeGopDisplayRole": @"external", capability: @YES, power: @YES}], 0, false);
+    check(@[@{capability: @NO, power: @YES}], 0, false);
+    check(@[legacy, legacy], 0, false);
+    check(@[], 0, false);
+    check(nil, 0, false);
+    puts("PASS: internal panel selection, external-first ordering, power and service ownership");
+}
 
 static void testLoginFaceStartup() {
     using namespace elden_unlock;
@@ -37,6 +108,7 @@ static void testLoginFaceStartup() {
 }
 
 int main() { @autoreleasepool {
+    testPanelSelection();
     testLoginFaceStartup();
     using elden_unlock::displayReady;
     NSString *hold=@"sm8750-policy-usb-sleep-hold";

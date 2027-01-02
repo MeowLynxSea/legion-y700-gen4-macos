@@ -915,12 +915,13 @@ class TestFirstInstallTools(unittest.TestCase):
         self.assertIn("isEldenInternalPanelUuid", sys_src)
 
         ref_src = (REPO_ROOT / "tools/EldenStatus/elden-refreshd.swift").read_text(encoding="utf-8")
-        self.assertIn("NativeGopDisplayRole", ref_src)
+        self.assertIn("gGopService = CachedIOService(copyService: eldenCopyInternalDisplay)", ref_src)
         self.assertIn("extractTargetTopologies", ref_src)
         self.assertIn("topologyKey", ref_src)
         self.assertIn("kCFPreferencesAnyHost", ref_src)
 
         hud_src = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text(encoding="utf-8")
+        self.assertIn("service = eldenCopyInternalDisplay()", hud_src)
         self.assertIn("EldenHudCurtainWindow", hud_src)
         self.assertIn("constrainFrameRect", hud_src)
         self.assertIn("hudWindows", hud_src)

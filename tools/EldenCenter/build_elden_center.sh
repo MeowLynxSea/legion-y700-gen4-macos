@@ -112,7 +112,7 @@ echo "==> [1/7] Compiling EldenCenter microkernel host..."
 swiftc -O -target arm64-apple-macos15.0 -sdk "$SDK" \
   -framework AppKit -framework SwiftUI -framework Foundation -framework IOKit -framework SystemConfiguration \
   -framework Carbon -framework Security -framework CoreAudio -framework AudioToolbox \
-  -import-objc-header "$TOOLS_DIR/EldenLockSwitch.h" \
+  -import-objc-header "$STATUS_DIR/EldenStatusBridge.h" \
   "$TOOLS_DIR/EldenLockBackdrop.swift" "$TOOLS_DIR/EldenPluginContract.swift" "$STATUS_DIR/CenterOverlayPacks.swift" "$STATUS_DIR/AutomationEngine.swift" "$STATUS_DIR/SlotManager.swift" "$STATUS_DIR/PluginSupervisor.swift" \
   "$STATUS_DIR/NPU.swift" "$STATUS_DIR/SleepPolicy.swift" "$STATUS_DIR/BootSwitch.swift" \
   "$TOOLS_DIR/SystemUpdate.swift" "$STATUS_DIR/LockWakeState.swift" "$STATUS_DIR/EldenStatus.swift" \

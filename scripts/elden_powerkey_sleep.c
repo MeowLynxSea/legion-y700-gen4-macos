@@ -40,6 +40,7 @@
 
 #define ELDEN_AQUA_LOGIN_SWITCH 1
 #include "../tools/EldenLockSwitch.h"
+#include "../tools/EldenInternalDisplay.h"
 
 extern char **environ;
 
@@ -70,6 +71,8 @@ typedef struct {
   io_object_t interest;
   io_service_t displaySvc;
   io_object_t displayInterest;
+  bool usingWrangler;
+  bool panelOn;
   io_connect_t rootPowerPort;
   io_object_t rootPowerNotifier;
   IONotificationPortRef rootPowerNotifyPort;
@@ -789,17 +792,36 @@ static void on_service_interest(void *refcon, io_service_t service, uint32_t mes
   }
 }
 
+#endif
+
+// NativeGopDisplay reports API-only blanking and the panel becoming ready
+// through property changes, even when the system has not slept.
+static bool panel_is_on(io_service_t service) {
+  CFTypeRef power = IORegistryEntryCreateCFProperty(service, CFSTR("sm8750-display-power"), NULL, 0);
+  if (!power) return false;
+  bool on = CFEqual(power, kCFBooleanTrue);
+  CFRelease(power);
+  return on;
+}
+
 static void on_display_interest(void *refcon, io_service_t service, uint32_t messageType,
                                 void *messageArgument) {
-  (void)service;
   (void)messageArgument;
   BridgeState *st = (BridgeState *)refcon;
-  if (!st) return;
+  if (!st || service != st->displaySvc) return;
+  if (messageType == kIOMessageServicePropertyChange && !st->usingWrangler) {
+    bool on = panel_is_on(service);
+    if (on == st->panelOn) return;
+    messageType = on ? kIOMessageDeviceHasPoweredOn : kIOMessageDeviceWillPowerOff;
+  }
   if (messageType == kIOMessageDeviceWillPowerOff) {
+    st->panelOn = false;
     cancel_pending_wake_rescue();
   } else if (messageType == kIOMessageDeviceHasPoweredOn) {
+    st->panelOn = true;
     schedule_display_worker(wake_rescue_worker, 0);
   } else if (messageType == kIOMessageServiceIsTerminated) {
+    cancel_pending_wake_rescue();
     if (st->displayInterest != IO_OBJECT_NULL) {
       IOObjectRelease(st->displayInterest);
       st->displayInterest = IO_OBJECT_NULL;
@@ -811,6 +833,7 @@ static void on_display_interest(void *refcon, io_service_t service, uint32_t mes
   }
 }
 
+#ifndef ELDEN_POWERKEY_TEST_HARNESS
 static void on_root_power_callback(void *refcon, io_service_t service, natural_t messageType,
                                    void *messageArgument) {
   (void)service;
@@ -836,18 +859,31 @@ static void on_root_power_callback(void *refcon, io_service_t service, natural_t
   }
 }
 
-static void attach_if_needed(BridgeState *st) {
-  if (st->displaySvc == IO_OBJECT_NULL) {
-    io_service_t dsvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NativeGopDisplay"));
-    if (dsvc == IO_OBJECT_NULL) {
-      dsvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IODisplayWrangler"));
-    }
-    if (dsvc != IO_OBJECT_NULL) {
-      st->displaySvc = dsvc;
-      (void)IOServiceAddInterestNotification(st->notifyPort, dsvc, kIOGeneralInterest,
-                                             on_display_interest, st, &st->displayInterest);
-    }
+static void attach_display(BridgeState *st) {
+  if (st->displaySvc && !st->usingWrangler) return;
+  io_service_t display = eldenCopyInternalDisplay();
+  bool fallback = !display;
+  if (fallback) {
+    if (st->displaySvc) return;
+    display = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IODisplayWrangler"));
+    if (!display) return;
   }
+  io_object_t interest = IO_OBJECT_NULL;
+  if (IOServiceAddInterestNotification(st->notifyPort, display, kIOGeneralInterest,
+                                       on_display_interest, st, &interest) != KERN_SUCCESS) {
+    IOObjectRelease(display);
+    return;
+  }
+  if (st->displayInterest) IOObjectRelease(st->displayInterest);
+  if (st->displaySvc) IOObjectRelease(st->displaySvc);
+  st->displaySvc = display;
+  st->displayInterest = interest;
+  st->usingWrangler = fallback;
+  st->panelOn = !fallback && panel_is_on(display);
+}
+
+static void attach_if_needed(BridgeState *st) {
+  attach_display(st);
   if (st->svc != IO_OBJECT_NULL) return;
   io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Policy"));
   if (svc == IO_OBJECT_NULL) return;

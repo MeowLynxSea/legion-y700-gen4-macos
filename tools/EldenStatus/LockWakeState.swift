@@ -1,5 +1,24 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 
+// The password keyboard belongs to LoginWindow. A wake event alone cannot
+// turn a native session into a lock request.
+enum EldenLoginMode: Sendable {
+    case touch, nativeKeyboard, native
+
+    init?(status: [String: Any]) {
+        guard status["ok"] as? Bool == true, let touch = status["authdbEnabled"] as? Bool else { return nil }
+        if touch {
+            self = .touch
+        } else {
+            self = status["nativeLoginKeyboardEnabled"] as? Bool == true ? .nativeKeyboard : .native
+        }
+    }
+
+    func needsLoginWindow(explicitLock: Bool, screenLocked: Bool) -> Bool {
+        self == .touch || (self == .nativeKeyboard && (explicitLock || screenLocked))
+    }
+}
+
 // MARK: - EldenLockWakeState
 struct EldenLockWakeState: Equatable {
     // Creation of the new session and takeover of the console are separate events.

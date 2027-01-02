@@ -78,6 +78,55 @@ check('unknown mappings fall back and null/false disable', () => {
 })
 // Run the real window controller with a small, in-memory Accessibility model.
 const tablet = fs.readFileSync(path.join(root, 'tablet.js'), 'utf8')
+check('Dock restores the prior auto-hide preference when the gesture strip stops', () => {
+    const source = tablet.slice(tablet.indexOf('var dock ='), tablet.indexOf('function tabletScreen()'))
+    let hidden = false
+    const timers = new Set()
+    const env = {
+        ObjC: { bindFunction() {}, unwrap: value => value },
+        $: {
+            NSScreen: { screens: { count: 1 } },
+            CoreDockGetAutoHideEnabled: () => hidden,
+            CoreDockSetAutoHideEnabled(value) { hidden = value }
+        },
+        workspace: { frontmostApplication: { activationPolicy: 0, bundleIdentifier: 'test.app' } },
+        locked: () => false, sleeping: false, panel: {}, strip: {}, keyboardID: 'keyboard',
+        timer(seconds, name) {
+            timers.add(name)
+            return { get invalidate() { timers.delete(name) } }
+        }
+    }
+    vm.runInNewContext(source, env)
+    const dock = env.dock
+    dock.setActive(true)
+    dock.sync()
+    assert.equal(hidden, true)
+    dock.front(env.workspace.frontmostApplication)
+    dock.setActive(false)
+    assert.equal(hidden, false)
+    assert.equal(timers.size, 0)
+    dock.sync()
+    assert.equal(hidden, false)
+    hidden = true
+    dock.setActive(true)
+    assert.equal(dock.reveal(), true)
+    dock.sync()
+    assert.equal(hidden, false)
+    dock.setActive(false)
+    assert.equal(hidden, true)
+    assert.equal(timers.size, 0)
+    hidden = false
+    dock.setActive(true)
+    dock.sync()
+    assert.equal(hidden, true)
+    dock.reveal()
+    dock.sync()
+    assert.equal(hidden, false)
+    hidden = true // The user changes the preference while the Dock is visible.
+    dock.setActive(false)
+    assert.equal(hidden, true)
+    assert.equal(timers.size, 0)
+})
 const start = tablet.indexOf('var windowTools=')
 const end = tablet.indexOf('function gridMetrics(', start)
 assert.ok(start >= 0 && end > start)
