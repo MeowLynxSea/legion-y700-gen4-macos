@@ -38,14 +38,14 @@
     {
       "id": "io.github.chenyuhao0628.elden-desktop-library",
       "name": "触控应用库",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "BlissBabel",
       "description": "用大图标浏览、翻页和启动应用。可以单独从侧栏打开，也可配合全面屏手势使用。",
       "kind": "extension",
       "slot": "center.page",
-      "download_url": "https://github.com/chenyuhao0628/elden-desktop-library/releases/download/v1.0.0/plugin.eldenpack",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-library/releases/download/v1.0.1/plugin.eldenpack",
       "mirror_urls": [],
-      "sha256": "0c13447e9ac6df5637239136aa3c3d80f5b02e1c983c96b29bbc7e9f1cf8dcb3",
+      "sha256": "f8c459d2ebf2144d5760cf93d272ccf6f25262020792e60e3e436e91e764baab",
       "capabilities": [
         "ui.panel"
       ],
@@ -54,14 +54,14 @@
     {
       "id": "io.github.chenyuhao0628.elden-desktop-display",
       "name": "外接显示增强",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "BlissBabel",
       "description": "连接外屏后切换扩展、镜像和仅外屏，调整 HiDPI 缩放。请先在 EldenCenter 选择双屏。",
       "kind": "extension",
       "slot": "center.page",
-      "download_url": "https://github.com/chenyuhao0628/elden-desktop-display/releases/download/v1.0.0/plugin.eldenpack",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-display/releases/download/v1.0.1/plugin.eldenpack",
       "mirror_urls": [],
-      "sha256": "4c35d6176573680aef5db9a9d17ae39f26d64190055e831ac6ee9a63d2024900",
+      "sha256": "27ed1ac55184f6b6f639d274d8a179f52706444c67feeb52ab1e47177f40cbf2",
       "capabilities": [
         "ui.panel"
       ],
@@ -70,14 +70,14 @@
     {
       "id": "io.github.chenyuhao0628.elden-desktop-color",
       "name": "内屏色彩",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "BlissBabel",
       "description": "在内屏预览和切换 P3、sRGB、鲜艳模式，支持恢复系统原色。",
       "kind": "extension",
       "slot": "center.page",
-      "download_url": "https://github.com/chenyuhao0628/elden-desktop-color/releases/download/v1.0.0/plugin.eldenpack",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-color/releases/download/v1.0.1/plugin.eldenpack",
       "mirror_urls": [],
-      "sha256": "43892989fee807624679c736520f07ad34549b7ecb4a673f2fc00f3ee1234d35",
+      "sha256": "9d0b0ac6d5e00c85b3b2e764bc3708ea8abbd7f082602af133329dac242712ce",
       "capabilities": [
         "ui.panel"
       ],
@@ -86,14 +86,14 @@
     {
       "id": "io.github.chenyuhao0628.elden-desktop-tone",
       "name": "智能原彩",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "BlissBabel",
       "description": "按环境光和时段调整内屏原彩强度。前摄辅助默认关闭，可在面板里单独开启。适用于 macOS 27.3（26C62）。",
       "kind": "extension",
       "slot": "center.page",
-      "download_url": "https://github.com/chenyuhao0628/elden-desktop-tone/releases/download/v1.0.0/plugin.eldenpack",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-tone/releases/download/v1.0.1/plugin.eldenpack",
       "mirror_urls": [],
-      "sha256": "d028e9c1a31344fb30c0545e7619d79235f36f55a341caa4722d3bc99b40a648",
+      "sha256": "c62707781ba893356079f327958d5452e0318845f5c8c67611fa789bb0c2c5e2",
       "capabilities": [
         "ui.panel"
       ],
